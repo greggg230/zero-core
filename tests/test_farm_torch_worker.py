@@ -632,7 +632,9 @@ def test_a_capture_beside_another_threads_play_on_the_gpu():
     for t in ths:
         t.start()
     t0 = time.time()
-    while time.time() - t0 < 8 and not stop.is_set():
+    # (until both threads did enough - at least 8 s, at most 120 s on a GPU busy with other work)
+    while not stop.is_set() and time.time() - t0 < 120 and (time.time() - t0 < 8 or counts['play'] <= 100
+                                                            or counts['build'] <= 20):
         time.sleep(0.1)
     stop.set()
     for t in ths:

@@ -10725,7 +10725,7 @@ pool of 4 round-robin streams: `new_stream` never returns a reserved one however
 `capturing` passes the device's capture stream and thread_local; a capturing forward forks onto the fork stream, an
 eager one onto its own); `test_a_capture_beside_another_threads_play_on_the_gpu` (CUDA only: one thread plays a toy
 token network's graphs and takes a new evaluator every 20 batches, the other builds evaluators and captures three
-shapes each, 8 s: no error, every answer identical; failed 3 of 3 before); `test_cuda_graph_captures_never_overlap`
+shapes each, at least 8 s and 20 builds: no error, every answer identical; failed 3 of 3 before); `test_cuda_graph_captures_never_overlap`
 (81.3) passes unchanged in substance.
 **Measured on the farm**: see the game repos' release notes (Riftbound Zero's torch alternate of the first pin with
 this change); the coordinator's crash count for the torch machines is the check.
