@@ -1689,9 +1689,13 @@ class TokenNet(nn.Module):
         """`_static_side`'s second stream (inference on CUDA: no gradients), one per device; None otherwise."""
         if not x.is_cuda or torch.is_grad_enabled():
             return None
+        from .infer import capture_fork_stream, new_stream
+        if torch.cuda.is_current_stream_capturing():
+            # (inside a capture: the reserved fork stream - no other thread's work lands on it mid-capture, docs/az.md 86)
+            return capture_fork_stream(x.device)
         cache = getattr(self, '_side', None)
         if cache is None or cache[0] != x.device:
-            cache = self._side = (x.device, torch.cuda.Stream(x.device))
+            cache = self._side = (x.device, new_stream(x.device))
         return cache[1]
 
     def _static_side(self, x, n_players, full, ntok, aux, tail, ov, NT, NO, side):

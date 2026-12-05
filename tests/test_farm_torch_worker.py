@@ -451,6 +451,12 @@ def test_cuda_graph_captures_never_overlap(monkeypatch):
     mu = threading.Lock()
 
     class FakeStream:
+        cuda_stream = 0
+
+        def __init__(self, *a):
+            FakeStream.cuda_stream += 1
+            self.cuda_stream = FakeStream.cuda_stream
+
         def wait_stream(self, other):
             pass
 
@@ -472,10 +478,11 @@ def test_cuda_graph_captures_never_overlap(monkeypatch):
                     state['in'] -= 1
             return False
     fake = types.SimpleNamespace(
-        Stream=FakeStream, current_stream=lambda *a: FakeStream(), CUDAGraph=object,
-        stream=lambda s: FakeCtx(False), graph=lambda g, pool=None, capture_error_mode=None: FakeCtx(True),
+        Stream=FakeStream, current_stream=lambda *a: FakeStream(), CUDAGraph=object, current_device=lambda: 0,
+        stream=lambda s: FakeCtx(False), graph=lambda g, pool=None, stream=None, capture_error_mode=None: FakeCtx(True),
         graph_pool_handle=lambda: None)
     monkeypatch.setattr(I.torch, 'cuda', fake)
+    monkeypatch.setattr(I, '_RESERVED', {})
     both = threading.Barrier(2)
 
     def runner():
@@ -515,3 +522,120 @@ def test_cuda_graph_captures_never_overlap(monkeypatch):
     assert state['n'] == 6 and [r.captures for r in rs] == [3, 3]
     assert state['max'] == 1, f'{state["max"]} captures at once'
     assert isinstance(I.CAPTURE_MU, type(threading.RLock()))
+
+
+def test_capture_streams_are_never_handed_out(monkeypatch):
+    """torch's pool hands its streams out round-robin (32 per device and priority): a runner's copy stream drawn after
+    31 others was the capture stream, and another thread's uploads then went into a capture (the farm's torch worker:
+    cudaErrorStreamCaptureIsolation / Implicit / Unjoined and illegal memory accesses whenever the checkpoint thread
+    captured, docs/az.md 86). Here the pool holds 4 streams: every capture records on the device's reserved capture
+    stream, a capturing forward forks onto the reserved fork stream, and `new_stream` - every other stream of the
+    package - never gives either out, however often the pool wraps."""
+    import types
+    from zero import infer as I
+    from zero import net as N
+    made = []
+
+    class Pool:
+        def __init__(self, dev=None):
+            k = 0 if dev is None else int(dev)
+            made.append(k)
+            self.cuda_stream = (k, sum(1 for d in made if d == k) % 4)
+
+    seen = {}
+
+    @__import__('contextlib').contextmanager
+    def graph(g, pool=None, stream=None, capture_error_mode=None):
+        seen['stream'], seen['mode'] = stream, capture_error_mode
+        yield
+    capturing = {'on': False}
+    fake = types.SimpleNamespace(Stream=Pool, current_device=lambda: 1, graph=graph,
+                                 is_current_stream_capturing=lambda: capturing['on'])
+    monkeypatch.setattr(I.torch, 'cuda', fake)
+    monkeypatch.setattr(I, '_RESERVED', {})
+    for dev in (None, 'cuda:0', 'cuda:1'):
+        cap, fork = I._reserved(dev)
+        assert cap.cuda_stream != fork.cuda_stream
+        for _ in range(40):
+            assert I.new_stream(dev).cuda_stream not in (cap.cuda_stream, fork.cuda_stream)
+        with I.capturing(object(), None, dev):
+            assert seen == {'stream': cap, 'mode': I.CAPTURE_MODE}
+        assert I.capture_fork_stream(dev) is fork
+    assert I._reserved(None) is I._reserved('cuda:1') and I._reserved('cuda:0') is not I._reserved(None)
+    # a token network's forward forks onto the reserved stream only while its thread captures
+    m = types.SimpleNamespace()
+    x = types.SimpleNamespace(is_cuda=True, device='cuda:0')
+    monkeypatch.setattr(N.torch, 'is_grad_enabled', lambda: False)
+    side = N.TokenNet._side_stream(m, x)
+    assert side.cuda_stream not in [s.cuda_stream for s in I._reserved('cuda:0')]
+    assert N.TokenNet._side_stream(m, x) is side
+    capturing['on'] = True
+    assert N.TokenNet._side_stream(m, x) is I._reserved('cuda:0')[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graphs need CUDA')
+def test_a_capture_beside_another_threads_play_on_the_gpu():
+    """The farm's crash on a GPU (docs/az.md 86): one thread plays a token network's CUDA graphs and takes a new
+    evaluator every few batches (a checkpoint switch: new copy and download streams), while another builds evaluators
+    and captures new batch shapes (the checkpoint's self-test). Before the reserved capture streams this died within
+    seconds (cudaErrorStreamCaptureIsolation, ...Invalidated, segfaults); now every answer is the one the same evaluator
+    gives alone, and nothing fails."""
+    from zero.infer import NetEvaluator
+    info = G.info('toy')
+    torch.manual_seed(5)
+    m = make_net(info, 'toy', 'tokens', 32, 1, heads=2).eval()
+    rng = np.random.default_rng(1)
+    games = []
+    while len(games) < 192:
+        g = G.engine().Game('toy', '{}', 2, int(rng.integers(1 << 30)))
+        for _ in range(int(rng.integers(0, 30))):
+            if g.over:
+                break
+            legal = g.legal()
+            g.step(legal[int(rng.integers(len(legal)))])
+        if not g.over:
+            games.append(np.asarray(g.encode(g.to_move), np.float32))
+    X = np.stack(games)
+
+    def batch(B):
+        return X[:B], np.full(B, 2), np.arange(B + 1, dtype=np.int32) * 2, np.tile(np.array([0, 3], np.int32), B)
+
+    def evaluator():
+        import copy
+        return NetEvaluator(copy.deepcopy(m).to('cuda'), 'cuda', graphs=True)
+    want = evaluator().evaluate(*batch(192))
+    stop, errs, counts = threading.Event(), [], {'play': 0, 'build': 0}
+
+    def play():
+        try:
+            while not stop.is_set():
+                ev = evaluator()
+                for _ in range(20):
+                    got = ev.evaluate(*batch(192))
+                    assert all(np.array_equal(u, v) for u, v in zip(want, got))
+                    counts['play'] += 1
+        except BaseException as e:  # noqa: BLE001 - shown by the test
+            errs.append(('play', e))
+            stop.set()
+
+    def build():
+        try:
+            while not stop.is_set():
+                ev = evaluator()
+                for B in (1, 65, 129):                  # (three graphs captured per evaluator)
+                    ev.evaluate(*batch(B))
+                counts['build'] += 1
+        except BaseException as e:  # noqa: BLE001
+            errs.append(('build', e))
+            stop.set()
+    ths = [threading.Thread(target=play), threading.Thread(target=build)]
+    for t in ths:
+        t.start()
+    t0 = time.time()
+    while time.time() - t0 < 8 and not stop.is_set():
+        time.sleep(0.1)
+    stop.set()
+    for t in ths:
+        t.join(60)
+    assert not errs, errs
+    assert counts['play'] > 100 and counts['build'] > 20, counts

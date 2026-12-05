@@ -10484,7 +10484,8 @@ the new evaluator meets the play's shapes, if the next generation's build starts
 
 **What.** `infer.CAPTURE_MU`, a process-wide lock held around every capture (`GraphRunner._graph`,
 `TokenGraphRunner._graph`: the `torch.cuda.graph` block only; warm-ups, replays and eager work stay outside it). With
-one capturing thread - every run until the torch worker - nothing changes.
+one capturing thread - every run until the torch worker - nothing changes. **Not enough**: the streams a capture
+records on were still torch's shared pool streams, which another thread's evaluator could draw - section 86.
 
 **Tests.** tests/test_farm_torch_worker.py `test_cuda_graph_captures_never_overlap` (torch.cuda stood in for: two
 runners capturing three shapes each on two threads, never two captures at once; it fails without the lock). **To check
@@ -10669,3 +10670,62 @@ and by a start that registers a new gen; a pause while the process runs is left 
 run gets no PUT at a start. Fails without the change. `test_pool_alternates_in_the_puts_definitions_and_records` ("the
 same alternates on the next start: no extra PUT") is unchanged and passes.
 **Measured**: not yet on a live run (Riftbound Zero's next anchor restart after a pin that includes it).
+
+## 86. Every capture on a reserved stream: torch's round-robin stream pool put another thread's work into a capture (no setting; zero-farm's torch workers, 2026-12-04)
+
+**Seen.** The farm's torch workers (section 80) died 15 times in 24 h on the two machines that run them, on builds of
+three Riftbound Zero commits (the coordinator's `failures`, 2026-12-03/04): `cudaErrorStreamCaptureIsolation`
+("dependency created on uncaptured work in another stream"), `cudaErrorStreamCaptureImplicit` ("operation would make
+the legacy stream depend on a capturing blocking stream"), `cudaErrorStreamCaptureUnjoined` ("capturing stream has
+unjoined work", raised by the checkpoint thread), and "an illegal memory access was encountered". Every one came in
+the second after "checkpoint N: building its evaluator while the games go on", after 1 to ~50 clean switches in the
+same lease, with a clean self-test of every earlier generation; the traceback (where it was kept) ends in the job
+thread's `launch` or `result`. Each crash gives back the lease's games in flight.
+
+**Cause** (reproduced). Section 81.3 made captures one at a time; it did not make the streams a capture records on the
+capturing thread's own. `torch.cuda.Stream()` hands out torch's pool streams **round-robin, 32 per device and
+priority** (the 33rd call returns the 1st stream again: checked on torch 2.11). The capture stream
+(`torch.cuda.graph`'s class-level `default_capture_stream`), the warm-up stream made for every capture, each
+`TokenGraphRunner`'s copy and download streams (made for every new evaluator, i.e. every generation in the worker) and
+the stream `TokenNet.forward_static` forks onto inside a capture (`_side_stream`) all came from that pool. Whenever the
+job thread's evaluator drew the stream the checkpoint thread was capturing on (or forking onto), its uploads and event
+waits were enqueued on a capturing stream: CUDA either refused them (Isolation, Implicit), invalidated the capture
+(Invalidated, Unjoined), or recorded them into the new evaluator's graph, which then replayed another thread's copy
+into memory that was gone (the illegal access). `capture_error_mode='thread_local'` checks a thread's own API calls,
+not who enqueues on a capturing stream. With 2 of 32 streams per new evaluator, roughly one generation in 16 armed the
+collision, which matches a crash every ~10-50 generations per machine.
+
+Reproduced on a PC with an RTX 5090 (torch 2.11.0+cu128, the torch runtime pack's version): one thread capturing
+small graphs over and over, the other replaying a graph with its uploads on a pool "copy stream" re-drawn every 200
+replays (a new evaluator): a crash in 1-3 s on every run (Isolation + Invalidated, once a segfault). Through the real
+evaluators: `test_a_capture_beside_another_threads_play_on_the_gpu` below failed 3 of 3 times without the change
+(Isolation; "operation not permitted on an event last recorded in a capturing stream").
+
+**What.** `infer._reserved(device)`: two pool streams per device, drawn once before any other stream of the package
+on that device - the **capture stream** and the **fork stream**. `infer.capturing(graph, pool, device)` is the one
+way this package captures: `CAPTURE_MU` (81.3), then `torch.cuda.graph(..., stream=<the capture stream>,
+capture_error_mode=CAPTURE_MODE)` (`GraphRunner._graph`, `TokenGraphRunner._graph`). `TokenNet._side_stream` returns
+the fork stream while its thread captures (`torch.cuda.is_current_stream_capturing()`), its own cached stream
+otherwise. Every other stream the package makes - the runners' copy and download streams, the capture warm-ups, the
+local linger's stream (`Run._linger`) - comes from `infer.new_stream(device)`, which draws from the pool and skips the
+two reserved streams. So no thread but the capturing one ever enqueues on a stream while it captures. Captures stay
+one at a time, so one capture stream and one fork stream per device are enough.
+
+The graphs, their kernels and their answers are unchanged (only the stream they were recorded on): the GPU test
+checks every answer bit for bit against the same evaluator alone. **Not covered**: code outside this package that
+draws `torch.cuda.Stream()` itself can still be handed a reserved stream by torch's pool (nothing in the trainer or the
+workers does).
+
+**No setting**: a fix; nothing changes for a run with one capturing thread except which pool stream it captures on.
+
+**Costs.** None measurable (two streams per device, held for the process).
+
+**Tests.** tests/test_farm_torch_worker.py `test_capture_streams_are_never_handed_out` (torch.cuda stood in for, a
+pool of 4 round-robin streams: `new_stream` never returns a reserved one however often the pool wraps, per device;
+`capturing` passes the device's capture stream and thread_local; a capturing forward forks onto the fork stream, an
+eager one onto its own); `test_a_capture_beside_another_threads_play_on_the_gpu` (CUDA only: one thread plays a toy
+token network's graphs and takes a new evaluator every 20 batches, the other builds evaluators and captures three
+shapes each, 8 s: no error, every answer identical; failed 3 of 3 before); `test_cuda_graph_captures_never_overlap`
+(81.3) passes unchanged in substance.
+**Measured on the farm**: see the game repos' release notes (Riftbound Zero's torch alternate of the first pin with
+this change); the coordinator's crash count for the torch machines is the check.
