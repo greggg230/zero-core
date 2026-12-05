@@ -631,6 +631,57 @@ def test_a_remote_worker_takes_the_phase_spec(monkeypatch):
         assert json.loads(w.spec) == json.loads(want)
 
 
+def test_a_restarted_trainer_puts_its_paused_farm_run_active_again(pool):
+    """docs/az.md 85: `selfplay_put` is kept in the pool's state across processes, so before this a restarted trainer
+    never PUT its farm run again - one its old companion paused as the run ended stayed paused and the run played
+    every game locally. Now each pool process reads the farm run's state once, at its first generation registered (or
+    found registered: a restart within an iteration), and PUTs its self-play body with state 'active' when it is not;
+    an active farm run is not PUT again; a pause while the process runs is left alone until the next start."""
+    fake, R, _ = pool
+    name = f'pool:{FARM}'
+    run_puts = lambda: [b for m, p, b in fake.calls if m == 'PUT' and p == f'/v1/admin/run/{FARM}']
+
+    def start(it, gen):
+        p = FP.Pool(QuotaRP(R), name)
+        p.begin(it)
+        wait(lambda: gen in fake.ckpts and p.state_checked, f'gen {gen} registered, the state read')
+        return p
+
+    def stop(p):
+        p.close()
+        p.th.join(10)
+        assert not p.th.is_alive()
+    p = start(1, 0)
+    stop(p)
+    assert len(run_puts()) == 2 and fake.runs[FARM]['state'] == 'active'
+    body = json.loads(json.dumps(run_puts()[-1]))      # (the fake keeps the PUT body object itself)
+    # the companion paused the farm run as the run ended; the trainer restarts within iteration 1 (gen 0 registered)
+    fake.runs[FARM]['state'] = 'paused'
+    p = start(1, 0)
+    try:
+        wait(lambda: len(run_puts()) == 3, 'PUT active again')
+        assert run_puts()[-1] == body and fake.runs[FARM]['state'] == 'active'
+        assert any('PUT active again' in ln for ln in R.lines)
+        # paused by hand while this process runs: its next gen leaves it paused
+        fake.runs[FARM]['state'] = 'paused'
+        p.begin(2)
+        wait(lambda: 1 in fake.ckpts and p.st['current_gen'] == 1, 'gen 1 registered')
+        assert len(run_puts()) == 3 and fake.runs[FARM]['state'] == 'paused'
+    finally:
+        stop(p)
+    # the next start registers a new gen: active again
+    p = start(3, 2)
+    try:
+        wait(lambda: len(run_puts()) == 4, 'PUT active at the new gen')
+        assert fake.runs[FARM]['state'] == 'active'
+    finally:
+        stop(p)
+    # active on the coordinator: a start PUTs nothing
+    p = start(4, 3)
+    stop(p)
+    assert len(run_puts()) == 4
+
+
 def test_selfplay_local_0_leaves_the_games_to_a_delivering_farm(pool):
     from zero.remoteplay import RemotePlay
     fake, R, _ = pool

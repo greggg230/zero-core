@@ -6867,7 +6867,8 @@ and is its validation. The trainer's side is one more kind of remote: the farm p
   pool_max_stale`, and posts the generation's running total (accepted + held) before each ack. It never holds a share of
   the quota and the run never waits for it: RemotePlay.end closes its shards with what it accepted. With `selfplay_local` 0,
   the pool counts as a remote taking work while a valid game arrived within `pool_live_s` (this machine then only trains;
-  when the farm goes quiet it plays again).
+  when the farm goes quiet it plays again). Each pool process puts a farm run it finds paused on the coordinator
+  active again at its first generation (85: the companion pauses it as a run ends; a restart resumes it).
 * **The farm run's `min_agent`** (`pool_min_agent`, default 0.2.8; zero-farm PROTOCOL rev 9): sent with every `PUT` of the
   farm run, so its leases go only to agents at or above it - 0.2.8 is the first agent that accepts a signed template naming
   a split or double-faced card ("Rough // Tumble", rev 8), which an older agent refuses; agents of an older stable release
@@ -10632,3 +10633,39 @@ after the start and right after gen 0's registration with no farm game; local ag
 after the registration; a farm game turns it off again; a stopped pool is not live.
 `test_selfplay_local_0_leaves_the_games_to_a_delivering_farm` (the setting off) is unchanged and passes.
 **Measured**: not yet on a live run (the first stew's next specialist turn).
+
+## 85. A restarted trainer puts its paused farm run active again (no setting; the farm pool, Riftbound Zero's anchor restarts, 2026-12-04)
+
+**Why.** The farm pool PUT its farm run's self-play body (state `active`) only while its state file said it had not
+(`selfplay_put`), or when its extras changed (`put_extras`, section 45). That flag is kept in `<run>/pool/<farm
+run>/state.json` across processes. A game package's companion (section 49; Riftbound Zero's `tools/farm_pause.py
+--when-ended`) pauses the run's farm runs on the coordinator as its supervisor ends, so that no machine plays games
+nobody reads. When that run was started again - Riftbound Zero's matchup queue restarts every run with its Elo anchors
+at gen 30 - the new trainer registered its generations but never PUT the farm run active: the farm played none of its
+games and the desktop played them all. Measured on Riftbound Zero's runs of 2026-12-03/04 (their `metrics.jsonl`): five
+runs lost 0.4-3.7 h each of farm self-play after their anchor restarts, until the run was resumed by hand.
+
+**What it does.** Each pool process reads its farm run's state once (`GET /v1/admin/run/<farm run>`), at the first
+generation it registers - or finds registered, a restart within an iteration whose gen the old process registered
+(`Pool._reactivate`). A farm run that was PUT before (`selfplay_put`) and that the coordinator lists as anything but
+`active` is PUT again with the pool's own self-play body, state `active` (the body it last sent), and the run's log
+says so. An active farm run is not PUT again (no extra call but the GET). With changed extras the registration's own
+PUT (section 45) carries state `active` as before and no GET is made.
+
+The coordinator does not record who paused a farm run, so the pool cannot tell the companion's pause from an owner's.
+The rule: a pause on the coordinator **while a trainer process runs** is left alone for the rest of that process; the
+trainer's next start (a restart, a crash's restart by the supervisor, a resume after PAUSE) puts it active. To keep a
+run's farm work stopped, stop the run (its companion then pauses the farm runs; a paused run keeps its companion, so
+pause the farm run by hand while it is paused), or drop the pool from `selfplay_remote` for the restart. A finished or stopped run is not restarted, so its paused farm run stays paused.
+
+**No setting**: a deliberate behaviour change of the farm pool only - the trainer's games, shards and definitions are
+unchanged; the only new coordinator traffic is one GET per pool process and, when the farm run is not active, one PUT.
+
+**Costs.** None measurable (one GET per process).
+
+**Tests.** tests/test_farm_pool.py `test_a_restarted_trainer_puts_its_paused_farm_run_active_again`: a farm run paused
+between two processes is PUT active again (the same body) by a restart within the iteration (gen already registered)
+and by a start that registers a new gen; a pause while the process runs is left alone at its next gen; an active farm
+run gets no PUT at a start. Fails without the change. `test_pool_alternates_in_the_puts_definitions_and_records` ("the
+same alternates on the next start: no extra PUT") is unchanged and passes.
+**Measured**: not yet on a live run (Riftbound Zero's next anchor restart after a pin that includes it).
