@@ -6867,7 +6867,8 @@ and is its validation. The trainer's side is one more kind of remote: the farm p
   pool_max_stale`, and posts the generation's running total (accepted + held) before each ack. It never holds a share of
   the quota and the run never waits for it: RemotePlay.end closes its shards with what it accepted. With `selfplay_local` 0,
   the pool counts as a remote taking work while a valid game arrived within `pool_live_s` (this machine then only trains;
-  when the farm goes quiet it plays again).
+  when the farm goes quiet it plays again). Each pool process puts a farm run it finds paused on the coordinator
+  active again at its first generation (85: the companion pauses it as a run ends; a restart resumes it).
 * **The farm run's `min_agent`** (`pool_min_agent`, default 0.2.8; zero-farm PROTOCOL rev 9): sent with every `PUT` of the
   farm run, so its leases go only to agents at or above it - 0.2.8 is the first agent that accepts a signed template naming
   a split or double-faced card ("Rough // Tumble", rev 8), which an older agent refuses; agents of an older stable release
@@ -10483,7 +10484,8 @@ the new evaluator meets the play's shapes, if the next generation's build starts
 
 **What.** `infer.CAPTURE_MU`, a process-wide lock held around every capture (`GraphRunner._graph`,
 `TokenGraphRunner._graph`: the `torch.cuda.graph` block only; warm-ups, replays and eager work stay outside it). With
-one capturing thread - every run until the torch worker - nothing changes.
+one capturing thread - every run until the torch worker - nothing changes. **Not enough**: the streams a capture
+records on were still torch's shared pool streams, which another thread's evaluator could draw - section 86.
 
 **Tests.** tests/test_farm_torch_worker.py `test_cuda_graph_captures_never_overlap` (torch.cuda stood in for: two
 runners capturing three shapes each on two threads, never two captures at once; it fails without the lock). **To check
@@ -10632,6 +10634,101 @@ after the start and right after gen 0's registration with no farm game; local ag
 after the registration; a farm game turns it off again; a stopped pool is not live.
 `test_selfplay_local_0_leaves_the_games_to_a_delivering_farm` (the setting off) is unchanged and passes.
 **Measured**: not yet on a live run (the first stew's next specialist turn).
+
+## 85. A restarted trainer puts its paused farm run active again (no setting; the farm pool, Riftbound Zero's anchor restarts, 2026-12-04)
+
+**Why.** The farm pool PUT its farm run's self-play body (state `active`) only while its state file said it had not
+(`selfplay_put`), or when its extras changed (`put_extras`, section 45). That flag is kept in `<run>/pool/<farm
+run>/state.json` across processes. A game package's companion (section 49; Riftbound Zero's `tools/farm_pause.py
+--when-ended`) pauses the run's farm runs on the coordinator as its supervisor ends, so that no machine plays games
+nobody reads. When that run was started again - Riftbound Zero's matchup queue restarts every run with its Elo anchors
+at gen 30 - the new trainer registered its generations but never PUT the farm run active: the farm played none of its
+games and the desktop played them all. Measured on Riftbound Zero's runs of 2026-12-03/04 (their `metrics.jsonl`): five
+runs lost 0.4-3.7 h each of farm self-play after their anchor restarts, until the run was resumed by hand.
+
+**What it does.** Each pool process reads its farm run's state once (`GET /v1/admin/run/<farm run>`), at the first
+generation it registers - or finds registered, a restart within an iteration whose gen the old process registered
+(`Pool._reactivate`). A farm run that was PUT before (`selfplay_put`) and that the coordinator lists as anything but
+`active` is PUT again with the pool's own self-play body, state `active` (the body it last sent), and the run's log
+says so. An active farm run is not PUT again (no extra call but the GET). With changed extras the registration's own
+PUT (section 45) carries state `active` as before and no GET is made.
+
+The coordinator does not record who paused a farm run, so the pool cannot tell the companion's pause from an owner's.
+The rule: a pause on the coordinator **while a trainer process runs** is left alone for the rest of that process; the
+trainer's next start (a restart, a crash's restart by the supervisor, a resume after PAUSE) puts it active. To keep a
+run's farm work stopped, stop the run (its companion then pauses the farm runs; a paused run keeps its companion, so
+pause the farm run by hand while it is paused), or drop the pool from `selfplay_remote` for the restart. A finished or stopped run is not restarted, so its paused farm run stays paused.
+
+**No setting**: a deliberate behaviour change of the farm pool only - the trainer's games, shards and definitions are
+unchanged; the only new coordinator traffic is one GET per pool process and, when the farm run is not active, one PUT.
+
+**Costs.** None measurable (one GET per process).
+
+**Tests.** tests/test_farm_pool.py `test_a_restarted_trainer_puts_its_paused_farm_run_active_again`: a farm run paused
+between two processes is PUT active again (the same body) by a restart within the iteration (gen already registered)
+and by a start that registers a new gen; a pause while the process runs is left alone at its next gen; an active farm
+run gets no PUT at a start. Fails without the change. `test_pool_alternates_in_the_puts_definitions_and_records` ("the
+same alternates on the next start: no extra PUT") is unchanged and passes.
+**Measured**: not yet on a live run (Riftbound Zero's next anchor restart after a pin that includes it).
+
+## 86. Every capture on a reserved stream: torch's round-robin stream pool put another thread's work into a capture (no setting; zero-farm's torch workers, 2026-12-04)
+
+**Seen.** The farm's torch workers (section 80) died 15 times in 24 h on the two machines that run them, on builds of
+three Riftbound Zero commits (the coordinator's `failures`, 2026-12-03/04): `cudaErrorStreamCaptureIsolation`
+("dependency created on uncaptured work in another stream"), `cudaErrorStreamCaptureImplicit` ("operation would make
+the legacy stream depend on a capturing blocking stream"), `cudaErrorStreamCaptureUnjoined` ("capturing stream has
+unjoined work", raised by the checkpoint thread), and "an illegal memory access was encountered". Every one came in
+the second after "checkpoint N: building its evaluator while the games go on", after 1 to ~50 clean switches in the
+same lease, with a clean self-test of every earlier generation; the traceback (where it was kept) ends in the job
+thread's `launch` or `result`. Each crash gives back the lease's games in flight.
+
+**Cause** (reproduced). Section 81.3 made captures one at a time; it did not make the streams a capture records on the
+capturing thread's own. `torch.cuda.Stream()` hands out torch's pool streams **round-robin, 32 per device and
+priority** (the 33rd call returns the 1st stream again: checked on torch 2.11). The capture stream
+(`torch.cuda.graph`'s class-level `default_capture_stream`), the warm-up stream made for every capture, each
+`TokenGraphRunner`'s copy and download streams (made for every new evaluator, i.e. every generation in the worker) and
+the stream `TokenNet.forward_static` forks onto inside a capture (`_side_stream`) all came from that pool. Whenever the
+job thread's evaluator drew the stream the checkpoint thread was capturing on (or forking onto), its uploads and event
+waits were enqueued on a capturing stream: CUDA either refused them (Isolation, Implicit), invalidated the capture
+(Invalidated, Unjoined), or recorded them into the new evaluator's graph, which then replayed another thread's copy
+into memory that was gone (the illegal access). `capture_error_mode='thread_local'` checks a thread's own API calls,
+not who enqueues on a capturing stream. With 2 of 32 streams per new evaluator, roughly one generation in 16 armed the
+collision, which matches a crash every ~10-50 generations per machine.
+
+Reproduced on a PC with an RTX 5090 (torch 2.11.0+cu128, the torch runtime pack's version): one thread capturing
+small graphs over and over, the other replaying a graph with its uploads on a pool "copy stream" re-drawn every 200
+replays (a new evaluator): a crash in 1-3 s on every run (Isolation + Invalidated, once a segfault). Through the real
+evaluators: `test_a_capture_beside_another_threads_play_on_the_gpu` below failed 3 of 3 times without the change
+(Isolation; "operation not permitted on an event last recorded in a capturing stream").
+
+**What.** `infer._reserved(device)`: two pool streams per device, drawn once before any other stream of the package
+on that device - the **capture stream** and the **fork stream**. `infer.capturing(graph, pool, device)` is the one
+way this package captures: `CAPTURE_MU` (81.3), then `torch.cuda.graph(..., stream=<the capture stream>,
+capture_error_mode=CAPTURE_MODE)` (`GraphRunner._graph`, `TokenGraphRunner._graph`). `TokenNet._side_stream` returns
+the fork stream while its thread captures (`torch.cuda.is_current_stream_capturing()`), its own cached stream
+otherwise. Every other stream the package makes - the runners' copy and download streams, the capture warm-ups, the
+local linger's stream (`Run._linger`) - comes from `infer.new_stream(device)`, which draws from the pool and skips the
+two reserved streams. So no thread but the capturing one ever enqueues on a stream while it captures. Captures stay
+one at a time, so one capture stream and one fork stream per device are enough.
+
+The graphs, their kernels and their answers are unchanged (only the stream they were recorded on): the GPU test
+checks every answer bit for bit against the same evaluator alone. **Not covered**: code outside this package that
+draws `torch.cuda.Stream()` itself can still be handed a reserved stream by torch's pool (nothing in the trainer or the
+workers does).
+
+**No setting**: a fix; nothing changes for a run with one capturing thread except which pool stream it captures on.
+
+**Costs.** None measurable (two streams per device, held for the process).
+
+**Tests.** tests/test_farm_torch_worker.py `test_capture_streams_are_never_handed_out` (torch.cuda stood in for, a
+pool of 4 round-robin streams: `new_stream` never returns a reserved one however often the pool wraps, per device;
+`capturing` passes the device's capture stream and thread_local; a capturing forward forks onto the fork stream, an
+eager one onto its own); `test_a_capture_beside_another_threads_play_on_the_gpu` (CUDA only: one thread plays a toy
+token network's graphs and takes a new evaluator every 20 batches, the other builds evaluators and captures three
+shapes each, at least 8 s and 20 builds: no error, every answer identical; failed 3 of 3 before); `test_cuda_graph_captures_never_overlap`
+(81.3) passes unchanged in substance.
+**Measured on the farm**: see the game repos' release notes (Riftbound Zero's torch alternate of the first pin with
+this change); the coordinator's crash count for the torch machines is the check.
 
 ## 87. Files a spec names, shipped to the farm by their content: spec assets (no setting; the package hook `spec_assets`, 2026-12-09)
 

@@ -576,6 +576,7 @@ class Pool:
         self.t_game = None                         # when the last valid game arrived (`live`)
         self.t_start = time.time()                 # (pool_live_start: this process's start and its last registration)
         self.t_reg = None
+        self.state_checked = False                 # (docs/az.md 85: the farm run's state read once in this process)
         self.closed = False
         self.error = None
         self.stopped = None                        # a definitive refusal stopped the pool: {reason, fix, t} (docs/az.md 70)
@@ -952,7 +953,10 @@ class Pool:
         """Gen `gen` (checkpoint `gen`) exported, uploaded, signed into a new definition version and registered
         current - each step once (state.json)."""
         from .run import model_path
-        if gen < 0 or str(gen) in self.st['gens'] and self.st['gens'][str(gen)].get('registered'):
+        if gen < 0:
+            return
+        if str(gen) in self.st['gens'] and self.st['gens'][str(gen)].get('registered'):
+            self._reactivate()                     # (a restart within an iteration: its gen registered before)
             return
         st = self.st
         if st.get('play') is None:
@@ -1116,11 +1120,32 @@ class Pool:
                 st['put_extras'] = extras
             else:
                 st.pop('put_extras', None)
+            self.state_checked = True              # (the PUT carries state 'active')
         self._save()
+        self._reactivate()
         self.log(f'gen {gen} registered current: farm self-play plays it')
         with self.mu:
             # (the new generation's count starts: games accepted from now on; the held ones count as held)
             st['accepted_total'] = 0
+
+    def _reactivate(self):
+        """Once per pool process, at its first generation registered (or found registered): a farm run whose self-play
+        was PUT before (`selfplay_put`, kept in the state across processes) but that the coordinator does not list as
+        'active' is PUT again with this pool's self-play body, state 'active' (docs/az.md 85). Without it a restarted
+        trainer left its farm run paused - the old supervisor's companion pauses the pools as the run ends (a game
+        package's companion, section 49) - and played every game on this machine (Riftbound Zero's anchor restarts,
+        2026-12-04: 0.4-3.7 h each). A pause on the coordinator while this process runs is left alone until the next
+        start. With changed extras (`put_extras`) the registration's own PUT carries state 'active' instead."""
+        st = self.st
+        if self.state_checked or not st.get('selfplay_put') or st.get('play') is None \
+                or st.get('put_extras', {}) != self._put_extras():
+            return
+        cur = self.client.get_or_none(f'/v1/admin/run/{self.farm}')
+        if cur is not None and cur.get('state') != 'active':
+            self.client.call('PUT', f'/v1/admin/run/{self.farm}', body=self._selfplay_body(st['play']))
+            self.log(f'farm run {self.farm} was {cur.get("state")!r} on the coordinator at the start of this process: '
+                     f'PUT active again (docs/az.md 85)')
+        self.state_checked = True
 
     # ---- ingesting
     def _ingest(self):

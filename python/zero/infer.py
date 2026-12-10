@@ -90,6 +90,63 @@ CAPTURE_MODE = 'thread_local'
 # on the same stream and CUDA invalidates them (cudaErrorStreamCaptureInvalidated at capture_end). Held for the capture
 # only: another thread's replays and eager work go on beside it, as 'thread_local' allows. One thread: no change
 CAPTURE_MU = threading.RLock()
+# The streams a capture records on are the capturing thread's alone (docs/az.md 86). `torch.cuda.Stream()` hands out
+# torch's pool streams round-robin - 32 per device and priority, so the 33rd is the 1st again - and the capture stream
+# (`torch.cuda.graph`'s class-level `default_capture_stream`) and the stream a forward forks onto inside a capture
+# (`net.TokenNet._side_stream`) came from that pool like every runner's copy and download streams. Whenever another
+# thread's runner drew the same stream, its uploads and waits went INTO the capture (thread_local checks API calls,
+# not which thread enqueues on a capturing stream): cudaErrorStreamCaptureIsolation, cudaErrorStreamCaptureImplicit,
+# cudaErrorStreamCaptureUnjoined, or a graph that replays another thread's copy into freed memory (an illegal memory
+# access). So every capture records on CAPTURE streams reserved once per device (`capturing`, `capture_fork_stream`),
+# and every other stream of this package comes from `new_stream`, which never hands out a reserved one
+_STREAMS_MU = threading.Lock()
+_RESERVED = {}                   # device index -> (capture stream, fork stream)
+
+
+def _device_index(device=None):
+    if device is None:
+        return torch.cuda.current_device()
+    d = torch.device(device)
+    return torch.cuda.current_device() if d.index is None else d.index
+
+
+def _reserved(device=None):
+    """The device's two reserved streams (capture, fork), drawn from torch's pool before any `new_stream` there."""
+    i = _device_index(device)
+    with _STREAMS_MU:
+        r = _RESERVED.get(i)
+        if r is None:
+            a = torch.cuda.Stream(i)
+            b = torch.cuda.Stream(i)
+            while b.cuda_stream == a.cuda_stream:
+                b = torch.cuda.Stream(i)
+            r = _RESERVED[i] = (a, b)
+    return r
+
+
+def new_stream(device=None):
+    """A CUDA stream for this package's own work beside the default stream (copies, downloads, warm-ups, a linger):
+    one of torch's pool streams, never a reserved capture stream (`_reserved`)."""
+    i = _device_index(device)
+    taken = {s.cuda_stream for s in _reserved(i)}
+    s = torch.cuda.Stream(i)
+    while s.cuda_stream in taken:
+        s = torch.cuda.Stream(i)
+    return s
+
+
+def capture_fork_stream(device=None):
+    """The stream a forward forks onto while its thread captures (joined before the capture ends): reserved, so no
+    other thread's work lands on it mid-capture."""
+    return _reserved(device)[1]
+
+
+@contextlib.contextmanager
+def capturing(graph, pool=None, device=None):
+    """`torch.cuda.graph(graph, pool)` on the device's reserved capture stream, one capture at a time in the process
+    (CAPTURE_MU, 81.3), thread_local (CAPTURE_MODE)."""
+    with CAPTURE_MU, torch.cuda.graph(graph, pool=pool, stream=_reserved(device)[0], capture_error_mode=CAPTURE_MODE):
+        yield
 
 
 def segment_softmax_np(logits, off):
@@ -179,15 +236,14 @@ class GraphRunner:
             x = torch.zeros((Bp, self.F), device=self.dev)
             n = torch.full((Bp,), 2, dtype=torch.int64, device=self.dev)
             with _capture_ctx(self.tf32):
-                side = torch.cuda.Stream()
+                side = new_stream(self.dev)
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side), torch.no_grad():
                     for _ in range(2):               # warm-up (cuDNN picks its kernels)
                         self._run(x, n)
                 torch.cuda.current_stream().wait_stream(side)
                 graph = torch.cuda.CUDAGraph()
-                with CAPTURE_MU, torch.no_grad(), torch.cuda.graph(graph, pool=self.pool,
-                                                                   capture_error_mode=CAPTURE_MODE):
+                with torch.no_grad(), capturing(graph, self.pool, self.dev):
                     out = self._run(x, n)
             g = self.graphs[Bp] = (graph, x, n, out)
         return g
@@ -565,7 +621,7 @@ class TokenGraphRunner:
 
     def _streams(self):
         if self.streams is None:
-            self.streams = (torch.cuda.Stream(self.dev), torch.cuda.Stream(self.dev))
+            self.streams = (new_stream(self.dev), new_stream(self.dev))
         return self.streams
 
     def _mirror(self, key, name, pin):
@@ -750,14 +806,14 @@ class TokenGraphRunner:
                 ntok.fill_(1)
                 self._pad_inputs(tail, ov)
                 with _capture_ctx(self.tf32):
-                    side = torch.cuda.Stream()
+                    side = new_stream(self.dev)
                     side.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(side):
                         for _ in range(2):           # warm-up (cuBLAS, the attention kernels)
                             self._run(x, n, full, ntok, tail, ov)
                     torch.cuda.current_stream().wait_stream(side)
                     graph = torch.cuda.CUDAGraph()
-                    with CAPTURE_MU, torch.cuda.graph(graph, pool=self.pool, capture_error_mode=CAPTURE_MODE):
+                    with capturing(graph, self.pool, self.dev):
                         out, aux = self._run(x, n, full, ntok, tail, ov)
             g = self.graphs[key] = (graph, x, reg, o, out, aux)
             self.captures += 1

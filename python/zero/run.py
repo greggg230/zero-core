@@ -79,7 +79,7 @@ from .data import BAD, ShardWriter, TargetStats, Window, WindowCache, batches, s
 from .rows import forward_kw
 from .farm_pool import Refused as PoolRefused
 from .finite import NonFinite, check_state, head
-from .infer import T_STEP, NetEvaluator, drive, use_amp
+from .infer import T_STEP, NetEvaluator, drive, new_stream, use_amp
 from .net import (NO_DECAY, EncodingMismatch, add_aux, add_reader, aux_layout, check_belief_head, check_checkpoint, load,
                   check_dup_reduce, make_net, no_decay_params, reader_layout, save, set_dup_reduce)
 from .protocol import MAX_SEATS
@@ -1564,7 +1564,7 @@ class Run:
         spec = G.spec_json(c['spec'])
         cap_held = int(c['games'])
         cuda = str(c['infer_device']).startswith('cuda') and torch.cuda.is_available()
-        side = torch.cuda.Stream() if cuda else None
+        side = new_stream() if cuda else None       # (never a reserved capture stream, docs/az.md 86)
         # shard_writer_thread (docs/az.md 31): the held games keep their records as they are (the next phase's
         # writer thread converts them); None = their sample arrays taken here, as before
         on = bool(c.get('shard_writer_thread'))
