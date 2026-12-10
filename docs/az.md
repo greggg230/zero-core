@@ -10669,7 +10669,7 @@ signed by its `reference_sha256` in the definition, section 45).
 
 No protocol change: the coordinator and agent see a reference set as before. A worker build without the store refuses
 such a spec loudly at its first game (the address is not a file); a game package marks the settings that produce such
-specs farm-capable only with a build that has it (mtg-zero: the `evaluator_*` settings, ENGINE.md 278).
+specs farm-capable only with a build that has it (mtg-zero: the `evaluator_*` settings, ENGINE.md 279).
 
 **Off by default.** A package without the hook (all but mtg-zero's `mtg_eoe`) plays exactly as before; with it, a spec
 without such a file is returned as it is. Desktop self-play always plays the run's own spec (files by path).
@@ -10685,5 +10685,5 @@ farm spec, the reference set the asset, the checkpoint PUT before the definition
 and replayed, a bad asset refused). tools/worker_parity.py and tools/worker_records_gate.py take `--farm-spec`: the
 native worker plays the hook's farm spec with `--asset` files while the Python side plays the run's spec (gate 2), or
 the records replay with the farm spec after registering the assets (gate 3); mtg-zero's tools/farm_compat.py runs both
-on an EoE deck-choice-by-evaluator preset in every gate (ENGINE.md 278).
-**Measured**: see mtg-zero ENGINE.md 278.
+on an EoE deck-choice-by-evaluator preset in every gate (ENGINE.md 279).
+**Measured**: see mtg-zero ENGINE.md 279.
