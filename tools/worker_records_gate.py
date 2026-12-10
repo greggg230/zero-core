@@ -48,10 +48,10 @@ def parse_set(kvs):
     return out
 
 
-def run_worker(a, settings_path, out):
+def run_worker(a, settings_path, out, extra=()):
     args = [a.worker, 'selfplay', '--settings', settings_path, '--games', str(a.games), '--gid-base', str(a.gid_base),
             '--seed', str(a.seed), '--threads', str(a.threads), '--out', out, '--prefix', 'g', '--output', 'both',
-            '--status-s', '30']
+            '--status-s', '30', *extra]
     if a.conc:
         args += ['--conc', str(a.conc)]
     if a.groups:
@@ -124,6 +124,9 @@ def main(argv=None):
     ap.add_argument('--set', action='append', default=[])
     ap.add_argument('--out', default=None)
     ap.add_argument('--json')
+    ap.add_argument('--farm-spec', action='store_true', help='the worker plays the farm spec (the package\'s spec_assets '
+                    'hook) with its files as --asset; the replay registers them and replays with it, as the farm pool '
+                    'does (docs/az.md 85)')
     ap.add_argument('--replay-only', action='store_true', help='replay and compare only: the worker files already in --out/worker')
     a = ap.parse_args(argv)
     if not a.uniform and not a.model:
@@ -148,6 +151,16 @@ def main(argv=None):
         print('# branched games: one records file and one shard (shard_rows past the job)', flush=True)
     out = a.out or os.path.join(os.getcwd(), f'records-gate-{int(time.time())}')
     os.makedirs(out, exist_ok=True)
+    extra, farm = [], None
+    if a.farm_spec:
+        from zero import package
+        from zero.spec_assets import asset_args, farm_spec, register
+        fs, assets = farm_spec(package.record_game(dict(DEFAULTS, **cfg)), G.spec_json(cfg['spec']))
+        if not assets:
+            raise SystemExit('--farm-spec: the spec names no asset (the farm plays it as it is)')
+        register(assets)
+        cfg['spec'] = fs
+        extra, farm = asset_args(assets), {'spec': fs, 'assets': sorted(assets)}
     sp = os.path.join(out, 'settings.json')
     with open(sp, 'w', encoding='utf-8') as f:
         json.dump(cfg, f)
@@ -155,7 +168,7 @@ def main(argv=None):
     if a.replay_only:
         secs, switched = 0.0, None
     else:
-        events, end, secs, switched = run_worker(a, sp, wout)
+        events, end, secs, switched = run_worker(a, sp, wout, extra)
         print(f'# worker: {end["stats"]["games"]} games in {secs:.0f} s; switched: {switched}', flush=True)
 
     rc = dict(DEFAULTS)
@@ -169,7 +182,7 @@ def main(argv=None):
     rep = {'worker': a.worker, 'settings': a.settings, 'set': parse_set(a.set), 'game': game, 'games': 0, 'rows': 0,
            'value_rows': 0, 'aux_rows': 0, 'nets': {}, 'setups': 0, 'files': len(recs), 'shards': len(shards),
            'arrays': 0, 'different': [], 'seconds_worker': round(secs, 1), 'replay_s': 0.0, 'record_bytes': 0,
-           'shard_bytes': 0, 'switched': switched}
+           'shard_bytes': 0, 'switched': switched, **({'farm_spec': farm} if farm else {})}
     if len(recs) != len(shards) or not recs:
         raise SystemExit(f'{len(recs)} records files, {len(shards)} shards')
     for rp, shp in zip(recs, shards):

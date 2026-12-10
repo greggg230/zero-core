@@ -10632,3 +10632,58 @@ after the start and right after gen 0's registration with no farm game; local ag
 after the registration; a farm game turns it off again; a stopped pool is not live.
 `test_selfplay_local_0_leaves_the_games_to_a_delivering_farm` (the setting off) is unchanged and passes.
 **Measured**: not yet on a live run (the first stew's next specialist turn).
+
+## 85. Files a spec names, shipped to the farm by their content: spec assets (no setting; the package hook `spec_assets`, 2026-12-09)
+
+**Why.** A game's spec can name a file on the trainer's machine that the game reads while it plays: mtg-zero's EoE
+sealed deck choice names its deck evaluator's export (`"evaluator": "<file>"`, mtg-zero docs/ENGINE.md 112), a
+~2 MB JSON the run retrains every few iterations. A farm worker has no such path, so a run with such a spec could not
+play on the farm at all (its setting `evaluator_every` was python-only, ENGINE.md 112's run 2 kept its self-play on
+the desktop). Putting the file into the definition is not possible (definition/1 is at most 1 MiB, refuses path-like
+strings, and every job line and record header carries the spec), and a new definition field would need a coordinator
+and agent revision and an agent release.
+
+**What it does.** A file is named by its content address, `sha256:<64 hex>`, and travels as data the farm already
+signs and ships: the generation's reference set (`reference.npz`, downloaded with every lease of the generation and
+signed by its `reference_sha256` in the definition, section 45).
+
+* The package hook `spec_assets` (`zero.package.Package(spec_assets={game: fn or 'module:attr'})`):
+  `fn(spec JSON) -> (farm spec JSON, {sha256: local file})`, the spec as a farm worker plays it (each file the game
+  would read replaced by its address) and the files. `zero.spec_assets.farm_spec(game, spec)` calls it and checks each
+  file's sha256; a hook that changes the spec without naming an asset is an error; no hook or nothing to replace
+  leaves the spec as it is (every game so far: no change at all).
+* The farm pool (`zero.farm_pool`): each generation's template carries the **farm** spec (the run's own phase or run
+  spec through the hook); when it names assets, the generation's reference set gets each file as an array
+  `asset_<sha256>` (uint8, 1-D; `zero.spec_assets.with_assets` writes `reference-assets.npz` beside the export) and
+  the trainer's own engine gets them (`asset_put`) before it replays a record of that spec. A record's header names
+  the farm spec, which the pool knows (`known_spec`). When a generation's template changes and carries assets, the
+  pool PUTs the generation's checkpoint (with that reference set) **before** it signs the new definition, so no lease
+  of the new template can start on the previous generation's reference set (the coordinator accepts a checkpoint
+  before its definition, and withholds leases until the current definition signs the current generation).
+* The native worker (`zero_worker::assets`, `zero_search::assets`): a job's `reference` (and each eval model's) is
+  read for `asset_*` arrays, each checked against its name and put into a process-wide store; the game resolves an
+  address from it (`zero_search::assets::resolve`: "no such asset in this process" when it is not there - never a
+  guess). The command line has `--asset FILE` (repeatable; selfplay, eval, check-config, driver-cfg) for the gates.
+* The torch worker (`zero.farm_torch_worker`) registers a job's reference assets the same way.
+* The Python engine bindings: `asset_put(bytes) -> sha256`, `asset_shas()`.
+
+No protocol change: the coordinator and agent see a reference set as before. A worker build without the store refuses
+such a spec loudly at its first game (the address is not a file); a game package marks the settings that produce such
+specs farm-capable only with a build that has it (mtg-zero: the `evaluator_*` settings, ENGINE.md 278).
+
+**Off by default.** A package without the hook (all but mtg-zero's `mtg_eoe`) plays exactly as before; with it, a spec
+without such a file is returned as it is. Desktop self-play always plays the run's own spec (files by path).
+
+**Costs.** The reference set grows by the files (mtg-zero's evaluator: ~2 MB uncompressed per generation download,
+`np.savez`, not compressed); hashing a file per generation; nothing on the search path (the store is read once per
+address and cached by the game).
+
+**Tests and checks.** crates/search `assets` (sha256 vectors against Python's hashlib at the block boundaries, the
+store), crates/worker `assets` (an npz with an asset array, a tampered one refused); tests/test_spec_assets.py;
+tests/test_farm_pool.py `test_a_phase_spec_with_assets_ships_them_in_its_gens_reference_set` (the template carries the
+farm spec, the reference set the asset, the checkpoint PUT before the definition, records of the farm spec accepted
+and replayed, a bad asset refused). tools/worker_parity.py and tools/worker_records_gate.py take `--farm-spec`: the
+native worker plays the hook's farm spec with `--asset` files while the Python side plays the run's spec (gate 2), or
+the records replay with the farm spec after registering the assets (gate 3); mtg-zero's tools/farm_compat.py runs both
+on an EoE deck-choice-by-evaluator preset in every gate (ENGINE.md 278).
+**Measured**: see mtg-zero ENGINE.md 278.

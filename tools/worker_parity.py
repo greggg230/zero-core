@@ -26,6 +26,10 @@ through the runtime's ONNX Runtime, T threads): settings whose seats need the ne
 (`selfplay_belief_tilt(s)`: a deck tilt, MTG Zero's best-of-three) - which the uniform evaluator has not. The graph's
 raw outputs are the same library's on the same batches, and both sides' softmax is the exact one (docs/az.md 44.2):
 the rows must still be byte-identical.
+
+With `--farm-spec` (docs/az.md 85) the native side plays the spec as a farm worker gets it - the game package's
+`spec_assets` hook's farm spec, every file it names given as `--asset FILE` - while the Python side plays the run's own
+spec (its files by path): the farm's games against the trainer's, bit for bit.
 """
 import argparse
 import glob
@@ -214,6 +218,7 @@ def main():
     ap.add_argument('--model', help='a zero-onnx/1 graph both sides answer with (default: the uniform evaluator)')
     ap.add_argument('--ort-dll', help='with --model: the native side\'s onnxruntime.dll (the Python side: onnxruntime)')
     ap.add_argument('--infer-threads', type=int, default=4, help='with --model: ONNX Runtime\'s intra-op threads, both sides')
+    ap.add_argument('--farm-spec', action='store_true', help='the native side plays the farm spec with its assets (docs/az.md 85)')
     a = ap.parse_args()
     if a.model and not a.ort_dll:
         ap.error('--model needs --ort-dll')
@@ -246,9 +251,23 @@ def main():
     print(f'Python remote worker: {py_s:.1f} s', flush=True)
     save_batches(os.path.join(a.out, 'py_batches.npz'), batches)
     t0 = time.time()
-    cmd = [a.worker, 'selfplay', '--settings', os.path.join(mirror, 'config.json'), '--games', str(a.games),
+    native_cfg, extra, farm = os.path.join(mirror, 'config.json'), [], None
+    if a.farm_spec:
+        from zero import games as G
+        from zero import package
+        from zero.spec_assets import asset_args, farm_spec
+        fs, assets = farm_spec(package.record_game(cfg), G.spec_json(cfg['spec']))
+        if not assets:
+            raise SystemExit('--farm-spec: the spec names no asset (the farm plays it as it is)')
+        native_cfg = os.path.join(a.out, 'native_config.json')
+        with open(native_cfg, 'w', encoding='utf-8') as f:
+            json.dump(dict(cfg, spec=fs), f, indent=1)
+        extra = asset_args(assets)
+        farm = {'spec': fs, 'assets': sorted(assets)}
+        print(f'native side: the farm spec, assets {sorted(assets)}', flush=True)
+    cmd = [a.worker, 'selfplay', '--settings', native_cfg, '--games', str(a.games),
            '--seed', str(seed), '--net', str(it - 1), '--threads', str(cfg['threads']), '--out', native,
-           '--record-batches', str(a.batches), '--record-file', os.path.join(a.out, 'native_batches.npz')]
+           '--record-batches', str(a.batches), '--record-file', os.path.join(a.out, 'native_batches.npz')] + extra
     cmd += ['--model', a.model, '--ort-dll', a.ort_dll, '--infer-threads', str(a.infer_threads)] if a.model else ['--uniform']
     p = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
     with open(os.path.join(a.out, 'native.log'), 'w', encoding='utf-8') as f:
@@ -260,7 +279,8 @@ def main():
     rs_shards = sorted(glob.glob(os.path.join(native, '*.npz')))
     bad, rows = compare(py_shards, rs_shards, batches, os.path.join(a.out, 'native_batches.npz'), a.batches)
     res = {'games': a.games, 'shards': len(py_shards), 'rows': rows, 'batches_compared': min(len(batches), a.batches),
-           'differences': bad, 'identical': not bad, 'python_s': round(py_s, 1)}
+           'differences': bad, 'identical': not bad, 'python_s': round(py_s, 1),
+           **({'farm_spec': farm} if farm else {})}
     print(json.dumps(res))
     with open(os.path.join(a.out, 'result.json'), 'w', encoding='utf-8') as f:
         json.dump(res, f, indent=1)
