@@ -267,14 +267,14 @@ fn info_dict<'py>(py: Python<'py>, i: &GameInfo) -> PyResult<Bound<'py, PyDict>>
     Ok(d)
 }
 
-/// Put a file's bytes into this module's content-addressed store (docs/az.md 85: a spec naming `sha256:<hex>`) -> the
+/// Put a file's bytes into this module's content-addressed store (docs/az.md 87: a spec naming `sha256:<hex>`) -> the
 /// sha256 (hex).
 #[pyfunction]
 fn asset_put(data: &[u8]) -> String {
     zero_search::assets::put(data.to_vec())
 }
 
-/// The sha256s of this module's content-addressed assets (docs/az.md 85), sorted.
+/// The sha256s of this module's content-addressed assets (docs/az.md 87), sorted.
 #[pyfunction]
 fn asset_shas() -> Vec<String> {
     zero_search::assets::shas()

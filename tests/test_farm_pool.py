@@ -612,7 +612,7 @@ def test_the_pool_follows_the_phase_spec_of_the_game_package(pool, monkeypatch):
 
 
 def test_a_phase_spec_with_assets_ships_them_in_its_gens_reference_set(pool, monkeypatch, tmp_path):
-    """docs/az.md 85: a phase spec whose game package's `spec_assets` names a file - the template plays the farm spec,
+    """docs/az.md 87: a phase spec whose game package's `spec_assets` names a file - the template plays the farm spec,
     the gen's reference set (a copy of the exporter's beside its graph) carries the file as asset_<sha256>, signed by the
     definition, the worker's settings check gets the file (--asset), the gen is registered current BEFORE the definition
     of its new template (no lease of that template on the previous gen), this process's engine store has it, and the

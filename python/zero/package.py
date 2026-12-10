@@ -181,7 +181,7 @@ class GamePackage:
                     metrics' `single_games`, the farm pool's ack); an unknown count is reported as not counted,
                     never estimated
     spec_assets     game -> fn(spec JSON) -> (farm spec JSON, {sha256 hex: local file}), or 'module:attr' (docs/az.md
-                    85): the spec a farm worker plays - every file the game reads named by its content address
+                    87): the spec a farm worker plays - every file the game reads named by its content address
                     (`sha256:<hex>`) instead of a path - and those files, shipped in each gen's reference set. It
                     must be exact: the farm spec plays the very same games given the same bytes. Default none: the
                     spec as it is, no assets
@@ -334,7 +334,7 @@ class GamePackage:
         return f
 
     def spec_assets_fn(self, game):
-        """`game`'s hook fn(spec JSON) -> (farm spec JSON, {sha256: file}) (`spec_assets`, docs/az.md 85), or None."""
+        """`game`'s hook fn(spec JSON) -> (farm spec JSON, {sha256: file}) (`spec_assets`, docs/az.md 87), or None."""
         f = self.spec_assets.get(game)
         if isinstance(f, str):
             f = self.spec_assets[game] = resolve(f)

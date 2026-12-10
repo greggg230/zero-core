@@ -478,7 +478,7 @@ class Job:
         self.sha256 = line.get('sha256')
         self.reference = os.path.join(base, line['reference']) if line.get('reference') else None
         if self.reference:
-            # (the spec's content-addressed assets ride in the reference set, signed with it: docs/az.md 85)
+            # (the spec's content-addressed assets ride in the reference set, signed with it: docs/az.md 87)
             from .spec_assets import read_assets, register_bytes
             try:
                 register_bytes(read_assets(self.reference))

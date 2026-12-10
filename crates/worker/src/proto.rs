@@ -167,7 +167,7 @@ pub fn build_id() -> String {
     std::env::var("ZERO_FARM_BUILD_ID").unwrap_or_else(|_| "unsigned-dev".into())
 }
 
-/// SHA-256 (FIPS 180-4), hex (zero_search's: the asset store's hash, docs/az.md 85).
+/// SHA-256 (FIPS 180-4), hex (zero_search's: the asset store's hash, docs/az.md 87).
 pub fn sha256_hex(data: &[u8]) -> String {
     zero_search::assets::sha256_hex(data)
 }
@@ -308,7 +308,7 @@ fn job_from_value(v: &Value, base: &Path) -> Result<Job, String> {
     let ort = job_ort(o, dylib, threads)?;
     let sha256 = o.get("sha256").and_then(|x| x.as_str()).map(String::from);
     let reference = o.get("reference").and_then(|x| x.as_str()).map(|r| base.join(r));
-    // (the spec's content-addressed assets ride in the network's reference set, signed with it: docs/az.md 85)
+    // (the spec's content-addressed assets ride in the network's reference set, signed with it: docs/az.md 87)
     if let Some(r) = &reference {
         crate::assets::load_reference(r)?;
     }
@@ -395,7 +395,7 @@ fn eval_job_from_value(v: &Value, base: &Path) -> Result<crate::evaljob::EvalJob
             let gen: u32 = g.parse().map_err(|_| format!("job: models key {g:?}: a generation"))?;
             let model = x.get("model").and_then(|p| p.as_str()).ok_or_else(|| format!("job: models[{g}] has no model"))?;
             let reference = x.get("reference").and_then(|r| r.as_str()).map(|r| base.join(r));
-            // (each network's reference set: its spec's assets, docs/az.md 85)
+            // (each network's reference set: its spec's assets, docs/az.md 87)
             if let Some(r) = &reference {
                 crate::assets::load_reference(r)?;
             }
@@ -871,7 +871,7 @@ fn fuzz_check(fg: &'static dyn crate::fuzz::FuzzGame, a: &Args) -> Result<i32, S
     Ok(0)
 }
 
-/// The command line's assets (docs/az.md 85): every `--asset FILE`, and with `reference` a reference set's.
+/// The command line's assets (docs/az.md 87): every `--asset FILE`, and with `reference` a reference set's.
 fn cli_assets(a: &Args, references: &[&str]) -> Result<(), String> {
     crate::assets::load_files(&a.all("--asset"))?;
     for r in references {

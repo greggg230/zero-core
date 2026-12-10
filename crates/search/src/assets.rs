@@ -1,4 +1,4 @@
-//! A process's content-addressed assets (docs/az.md 85): files a game's spec names by their content - the address
+//! A process's content-addressed assets (docs/az.md 87): files a game's spec names by their content - the address
 //! `sha256:<64 lowercase hex>` - instead of by a path, so a spec plays the same game wherever it is given its files.
 //!
 //! * **The store** is one per process (one per compiled module in a Python process: a game package's engine module
@@ -106,7 +106,7 @@ pub fn resolve(addr: &str) -> Result<Arc<Vec<u8>>, String> {
     get(sha).ok_or_else(|| {
         format!(
             "{addr}: no such asset in this process (a farm worker gets a spec's assets in its network's reference set, \
-             a command line with --asset FILE, a Python process through its engine module's asset_put; docs/az.md 85)"
+             a command line with --asset FILE, a Python process through its engine module's asset_put; docs/az.md 87)"
         )
     })
 }

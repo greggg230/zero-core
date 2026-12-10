@@ -10633,7 +10633,7 @@ after the registration; a farm game turns it off again; a stopped pool is not li
 `test_selfplay_local_0_leaves_the_games_to_a_delivering_farm` (the setting off) is unchanged and passes.
 **Measured**: not yet on a live run (the first stew's next specialist turn).
 
-## 85. Files a spec names, shipped to the farm by their content: spec assets (no setting; the package hook `spec_assets`, 2026-12-09)
+## 87. Files a spec names, shipped to the farm by their content: spec assets (no setting; the package hook `spec_assets`, 2026-12-09)
 
 **Why.** A game's spec can name a file on the trainer's machine that the game reads while it plays: mtg-zero's EoE
 sealed deck choice names its deck evaluator's export (`"evaluator": "<file>"`, mtg-zero docs/ENGINE.md 112), a

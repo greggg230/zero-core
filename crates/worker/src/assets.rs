@@ -1,4 +1,4 @@
-//! A job's content-addressed assets (docs/az.md 85): the files its spec names by content (`sha256:<hex>`), put into
+//! A job's content-addressed assets (docs/az.md 87): the files its spec names by content (`sha256:<hex>`), put into
 //! the process's store (`zero_search::assets`) before any game is made.
 //!
 //! * **From a reference set** ([`load_reference`]): a network's `reference.npz` (`selftest`) may hold arrays

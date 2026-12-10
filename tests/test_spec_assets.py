@@ -1,4 +1,4 @@
-"""zero.spec_assets (docs/az.md 85): a spec's content-addressed files - the game package's hook, the checks of each
+"""zero.spec_assets (docs/az.md 87): a spec's content-addressed files - the game package's hook, the checks of each
 file against its sha256, the reference set's asset arrays, the engine module's store."""
 import hashlib
 

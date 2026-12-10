@@ -126,7 +126,7 @@ def main(argv=None):
     ap.add_argument('--json')
     ap.add_argument('--farm-spec', action='store_true', help='the worker plays the farm spec (the package\'s spec_assets '
                     'hook) with its files as --asset; the replay registers them and replays with it, as the farm pool '
-                    'does (docs/az.md 85)')
+                    'does (docs/az.md 87)')
     ap.add_argument('--replay-only', action='store_true', help='replay and compare only: the worker files already in --out/worker')
     a = ap.parse_args(argv)
     if not a.uniform and not a.model:

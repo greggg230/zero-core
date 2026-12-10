@@ -1,4 +1,4 @@
-"""Content-addressed assets of a game spec (docs/az.md 85): files a spec names by their content - `sha256:<64 lowercase
+"""Content-addressed assets of a game spec (docs/az.md 87): files a spec names by their content - `sha256:<64 lowercase
 hex>` - instead of by a path, so a farm worker plays exactly the trainer's game with the very same bytes.
 
 **Why.** A spec may name a file the game reads (MTG Zero's EoE deck choice names its deck evaluator's export, ~2 MB,
@@ -82,7 +82,7 @@ def engine_put():
     f = getattr(E, 'asset_put', None)
     if f is None:
         raise RuntimeError(f'{package.active().engine} has no asset_put: this build cannot resolve a content-addressed '
-                           f'spec (docs/az.md 85) - rebuild the engine module of a commit that has it')
+                           f'spec (docs/az.md 87) - rebuild the engine module of a commit that has it')
     return f
 
 

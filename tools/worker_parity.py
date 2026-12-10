@@ -27,7 +27,7 @@ through the runtime's ONNX Runtime, T threads): settings whose seats need the ne
 raw outputs are the same library's on the same batches, and both sides' softmax is the exact one (docs/az.md 44.2):
 the rows must still be byte-identical.
 
-With `--farm-spec` (docs/az.md 85) the native side plays the spec as a farm worker gets it - the game package's
+With `--farm-spec` (docs/az.md 87) the native side plays the spec as a farm worker gets it - the game package's
 `spec_assets` hook's farm spec, every file it names given as `--asset FILE` - while the Python side plays the run's own
 spec (its files by path): the farm's games against the trainer's, bit for bit.
 """
@@ -218,7 +218,7 @@ def main():
     ap.add_argument('--model', help='a zero-onnx/1 graph both sides answer with (default: the uniform evaluator)')
     ap.add_argument('--ort-dll', help='with --model: the native side\'s onnxruntime.dll (the Python side: onnxruntime)')
     ap.add_argument('--infer-threads', type=int, default=4, help='with --model: ONNX Runtime\'s intra-op threads, both sides')
-    ap.add_argument('--farm-spec', action='store_true', help='the native side plays the farm spec with its assets (docs/az.md 85)')
+    ap.add_argument('--farm-spec', action='store_true', help='the native side plays the farm spec with its assets (docs/az.md 87)')
     a = ap.parse_args()
     if a.model and not a.ort_dll:
         ap.error('--model needs --ort-dll')

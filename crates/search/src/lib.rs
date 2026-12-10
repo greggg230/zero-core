@@ -22,7 +22,7 @@
 //! * `settings`: the driver's settings from JSON - seats, branch, starts, a whole `DriverCfg` (the one
 //!   parser the bindings and native workers share; docs/search.md 4.1).
 //! * `assets`: a process's content-addressed files (`sha256:<hex>`): what a game's spec names by its content instead
-//!   of a path - the farm worker gets them in its network's reference set (docs/az.md 85).
+//!   of a path - the farm worker gets them in its network's reference set (docs/az.md 87).
 pub mod assets;
 pub mod driver;
 pub mod dynapi;

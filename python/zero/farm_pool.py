@@ -368,7 +368,7 @@ def play_settings(worker, build_id, cfg, d, log=None, assets=None):
     a worker build older than the pool's own settings). A build announcing the feature `setting_classes` checks the
     settings with the trainer's declared classes - its own table and the game package's - and the template carries
     them, signed with it (zero.farm_h2h.with_classes, docs/az.md 61): a game package's new trainer-only setting needs no
-    new worker build. `assets` ({sha256: file}, docs/az.md 85): the files a content-addressed spec names, given to each
+    new worker build. `assets` ({sha256: file}, docs/az.md 87): the files a content-addressed spec names, given to each
     worker call as `--asset FILE` (none: the calls of before)."""
     from .farm_h2h import CLASSES_KEY, _stderr_log, config_refused, log_declared, with_classes, worker_json
     log = log or _stderr_log
@@ -550,7 +550,7 @@ class Pool:
         self.settings_of = settings_of or (lambda spec=None: play_settings(
             self.worker, self.build, dict(c) if spec is None else dict(c, spec=spec),
             os.path.join(self.dir, 'settings'), self.log, **({'assets': self.assets} if self.assets else {})))
-        # (docs/az.md 85: a spec's content-addressed assets - sha256 -> local file, every one this pool's specs named;
+        # (docs/az.md 87: a spec's content-addressed assets - sha256 -> local file, every one this pool's specs named;
         # those put into this process's engine store; the farm form of each spec asked)
         self.assets = {}
         self.registered = set()
@@ -563,7 +563,7 @@ class Pool:
         self.seed = coordinator_seed(self.farm)
         from . import games as G
         self.spec = G.spec_json(c['spec'])
-        self.farm_run_spec = self._farm(c['spec'])[0]   # (the run's spec as a farm worker plays it: docs/az.md 85)
+        self.farm_run_spec = self._farm(c['spec'])[0]   # (the run's spec as a farm worker plays it: docs/az.md 87)
         self.players = [int(p) for p in c['players']]
         self.aux = bool(getattr(self.R, 'aux', None))
         # (lock order, module docstring: dmu -> RemotePlay.mu -> mu; never a RemotePlay call while holding mu)
@@ -656,7 +656,7 @@ class Pool:
         return s if s is not None else self.R.cfg['spec']
 
     def _farm(self, spec):
-        """`spec` as a farm worker plays it (docs/az.md 85: the game package's `spec_assets`) -> (farm spec, its assets
+        """`spec` as a farm worker plays it (docs/az.md 87: the game package's `spec_assets`) -> (farm spec, its assets
         {sha256: file}); the assets put into this process's engine store (the replay of its records needs them)."""
         got = self.farm_specs.get(spec)
         if got is None:
@@ -672,7 +672,7 @@ class Pool:
     def _play_of(self, spec):
         """The template's play settings for `spec`: the run's settings (`settings_of()`, as before) for the run's spec,
         else the same with the spec replaced, checked by the worker build (`settings_of(spec)`) - the spec as a farm
-        worker plays it (`_farm`, docs/az.md 85: a spec without assets is itself)."""
+        worker plays it (`_farm`, docs/az.md 87: a spec without assets is itself)."""
         fs, _ = self._farm(spec)
         if spec == self.R.cfg['spec'] and fs == spec:
             return self.settings_of()
@@ -681,7 +681,7 @@ class Pool:
     def _assets_of_spec(self, s):
         """Before a record of the farm spec `s` replays: the assets of every gen defined with it put into this
         process's store - from the gen's own reference set (written there at its publication, each checked against its
-        name), so a resumed pool replays a gen of an earlier process (docs/az.md 85)."""
+        name), so a resumed pool replays a gen of an earlier process (docs/az.md 87)."""
         from .spec_assets import read_assets, register_bytes
         for g in self.st['gens'].values():
             if g.get('spec') != s or not g.get('assets'):
@@ -703,7 +703,7 @@ class Pool:
         for x in [self.spec, self.farm_run_spec] + [g.get('spec') for g in self.st['gens'].values() if g.get('spec')]:
             if _spec_value(x) == want:
                 if x != self.spec:
-                    self._assets_of_spec(x)        # (a farm spec naming assets: docs/az.md 85)
+                    self._assets_of_spec(x)        # (a farm spec naming assets: docs/az.md 87)
                 return x
         return None
 
@@ -961,13 +961,13 @@ class Pool:
         # (docs/az.md 52: a gen whose iteration plays another spec than the last definition's gets a template of its own;
         # a pool of the run's spec only never comes here)
         gspec = self._gen_spec(gen)
-        fspec, gassets = self._farm(gspec)         # (the spec as the farm plays it, its assets: docs/az.md 85)
+        fspec, gassets = self._farm(gspec)         # (the spec as the farm plays it, its assets: docs/az.md 87)
         play = st['play']
         g = st['gens'].setdefault(str(gen), {})
         if 'spec' in play and _spec_value(play['spec']) != _spec_value(fspec):
             play = st['play'] = self._play_of(gspec)
             if gassets and st.get('definition'):
-                # (docs/az.md 85: a new template naming assets is signed only after its gen is current - a lease of
+                # (docs/az.md 87: a new template naming assets is signed only after its gen is current - a lease of
                 # the new template never starts on the previous gen, whose reference set lacks them)
                 g['put_first'] = True
             self._save()
@@ -1034,7 +1034,7 @@ class Pool:
             self._save()
             self.log(f'gen {gen} exported ({g["export_s"]} s, {g["sha256"][:12]}){export_breakdown(ex)}')
         if gassets and not g.get('assets'):
-            # (docs/az.md 85: the spec's assets in the gen's reference set, which the definition signs - a copy of its
+            # (docs/az.md 87: the spec's assets in the gen's reference set, which the definition signs - a copy of its
             # own beside the graph, the exporter's file untouched)
             from .spec_assets import with_assets
             dst = with_assets(g['reference'], gassets, os.path.join(os.path.dirname(g['model']), 'reference-assets.npz'))
@@ -1072,7 +1072,7 @@ class Pool:
         if vkeys:                                  # (rev 20, 14.2: none - the body of before)
             body['variants'] = {k: {'model': vkeys[k], 'sha256': v['sha256']} for k, v in g['variants'].items()}
         if g.get('put_first') and not g.get('put'):
-            # (docs/az.md 85: the gen current before the definition of its new template - no lease meanwhile, as the
+            # (docs/az.md 87: the gen current before the definition of its new template - no lease meanwhile, as the
             # current definition does not sign it)
             self.client.call('PUT', f'/v1/admin/run/{self.farm}/checkpoint/{gen}', body=body)
             g['put'] = True
