@@ -6,16 +6,17 @@
 //!          [--threads T] [--infer-threads I] [--conc C] [--groups G] [--out DIR] [--prefix P]
 //!          [--ort-dll PATH] [--spinning 0|1] [--infer-workers W] [--record-batches N --record-file F] [--sha256 H (the model file's)]
 //!          [--status-s X] [--stdin-control] [--reference R] [--output shards|records|both (default shards)]
-//!          [--rolling [--flush-s X]]               one job from flags (the same runner; events on stdout;
+//!          [--rolling [--flush-s X]] [--asset FILE ...]
+//!                                                  one job from flags (the same runner; events on stdout;
 //!                                                  --rolling: a rolling job, `extend` on stdin)
 //! <worker> eval --settings F (--model GEN=M ... | --uniform) --seats JSON --games N [--gid-base G] [--seed S]
 //!          [--paired] [--threads T] [--infer-threads I] [--conc C] [--groups G] [--out DIR] [--prefix P]
 //!          [--reference GEN=R ...] [--sha256 GEN=H ...] [--ort-dll PATH] [--spinning 0|1] [--flush-games N]
-//!          [--record-batches N --record-file F] [--status-s X] [--stdin-control] [--lanes auto|one]
+//!          [--record-batches N --record-file F] [--status-s X] [--stdin-control] [--lanes auto|one] [--asset FILE ...]
 //!                                                  one eval job from flags (events on stdout; without --groups
 //!                                                  one group, without --infer-threads the lanes share --threads:
 //!                                                  docs/az.md 71)
-//! <worker> check-config <config.json> [--json] [--eval [--seats JSON]] [--platform P]
+//! <worker> check-config <config.json> [--json] [--eval [--seats JSON]] [--platform P] [--asset FILE ...]
 //!                                                  classify every setting (for self-play, or for an eval
 //!                                                  job); exit 1 on unknown / unsupported, or (a worker on P,
 //!                                                  default this build's platform) settings whose replay
@@ -166,44 +167,9 @@ pub fn build_id() -> String {
     std::env::var("ZERO_FARM_BUILD_ID").unwrap_or_else(|_| "unsigned-dev".into())
 }
 
-/// SHA-256 (FIPS 180-4), hex.
+/// SHA-256 (FIPS 180-4), hex (zero_search's: the asset store's hash, docs/az.md 85).
 pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let mut m = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    m.push(0x80);
-    while m.len() % 64 != 56 {
-        m.push(0);
-    }
-    m.extend_from_slice(&bits.to_be_bytes());
-    for c in m.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([c[4 * i], c[4 * i + 1], c[4 * i + 2], c[4 * i + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let mut v = h;
-        for i in 0..64 {
-            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-            let t2 = s0.wrapping_add(maj);
-            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
-        }
-        for i in 0..8 {
-            h[i] = h[i].wrapping_add(v[i]);
-        }
-    }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    zero_search::assets::sha256_hex(data)
 }
 
 fn game_of<'a>(games: &'a [GameEntry], s: &Settings) -> Result<&'a GameEntry, String> {
@@ -342,6 +308,10 @@ fn job_from_value(v: &Value, base: &Path) -> Result<Job, String> {
     let ort = job_ort(o, dylib, threads)?;
     let sha256 = o.get("sha256").and_then(|x| x.as_str()).map(String::from);
     let reference = o.get("reference").and_then(|x| x.as_str()).map(|r| base.join(r));
+    // (the spec's content-addressed assets ride in the network's reference set, signed with it: docs/az.md 85)
+    if let Some(r) = &reference {
+        crate::assets::load_reference(r)?;
+    }
     let eval = match o.get("model").and_then(|m| m.as_str()) {
         Some(m) => EvalKind::Onnx { model: base.join(m), ort, sha256, reference },
         None if o.get("uniform").and_then(|x| x.as_bool()) == Some(true) => EvalKind::Uniform,
@@ -424,7 +394,12 @@ fn eval_job_from_value(v: &Value, base: &Path) -> Result<crate::evaljob::EvalJob
         for (g, x) in m.as_object().ok_or("job: models is an object {\"<gen>\": {model, sha256, reference}}")? {
             let gen: u32 = g.parse().map_err(|_| format!("job: models key {g:?}: a generation"))?;
             let model = x.get("model").and_then(|p| p.as_str()).ok_or_else(|| format!("job: models[{g}] has no model"))?;
-            models.insert(gen, ModelSpec { model: base.join(model), sha256: x.get("sha256").and_then(|h| h.as_str()).map(String::from), reference: x.get("reference").and_then(|r| r.as_str()).map(|r| base.join(r)) });
+            let reference = x.get("reference").and_then(|r| r.as_str()).map(|r| base.join(r));
+            // (each network's reference set: its spec's assets, docs/az.md 85)
+            if let Some(r) = &reference {
+                crate::assets::load_reference(r)?;
+            }
+            models.insert(gen, ModelSpec { model: base.join(model), sha256: x.get("sha256").and_then(|h| h.as_str()).map(String::from), reference });
         }
     }
     let uniform = o.get("uniform").and_then(|x| x.as_bool()) == Some(true);
@@ -896,7 +871,17 @@ fn fuzz_check(fg: &'static dyn crate::fuzz::FuzzGame, a: &Args) -> Result<i32, S
     Ok(0)
 }
 
+/// The command line's assets (docs/az.md 85): every `--asset FILE`, and with `reference` a reference set's.
+fn cli_assets(a: &Args, references: &[&str]) -> Result<(), String> {
+    crate::assets::load_files(&a.all("--asset"))?;
+    for r in references {
+        crate::assets::load_reference(Path::new(r))?;
+    }
+    Ok(())
+}
+
 fn selfplay_cli(games: &'static [GameEntry], a: &Args) -> Result<i32, String> {
+    cli_assets(a, &a.get("--reference").into_iter().collect::<Vec<_>>())?;
     let settings = read_settings(a.get("--settings").ok_or("--settings <config.json>")?)?;
     let game = game_of(games, &settings)?;
     let refused = libm_refusals(game, &settings, false, crate::platform::PLATFORM);
@@ -955,6 +940,7 @@ fn eval_cli(w: &'static Worker, a: &Args) -> Result<i32, String> {
     let settings = read_settings(a.get("--settings").ok_or("--settings <config.json>")?)?;
     let game = game_of(w.games, &settings)?;
     let threads: usize = a.num("--threads")?.unwrap_or(1);
+    cli_assets(a, &gen_pairs(a, "--reference")?.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>())?;
     let seats = seats_of_value(&serde_json::from_str::<Value>(a.get("--seats").ok_or("--seats '[{\"net\": 1}, {\"net\": 2}]'")?).map_err(|e| format!("--seats: {e}"))?)?;
     let refs: std::collections::BTreeMap<u32, String> = gen_pairs(a, "--reference")?.into_iter().collect();
     let shas: std::collections::BTreeMap<u32, String> = gen_pairs(a, "--sha256")?.into_iter().collect();
@@ -1010,6 +996,7 @@ fn eval_cli(w: &'static Worker, a: &Args) -> Result<i32, String> {
 }
 
 fn check_config(w: &'static Worker, a: &Args) -> Result<i32, String> {
+    cli_assets(a, &[])?;
     let games = w.games;
     let path = a.positional().ok_or("check-config <config.json>")?;
     let s = read_settings(path)?;
@@ -1085,6 +1072,7 @@ fn check_config(w: &'static Worker, a: &Args) -> Result<i32, String> {
 }
 
 fn driver_cfg_cli(games: &'static [GameEntry], a: &Args) -> Result<i32, String> {
+    cli_assets(a, &[])?;
     let s = read_settings(a.positional().ok_or("driver-cfg <config.json>")?)?;
     let game = game_of(games, &s)?;
     if a.has("--eval") {

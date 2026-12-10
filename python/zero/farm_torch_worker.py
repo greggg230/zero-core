@@ -477,6 +477,13 @@ class Job:
         self.model = None if self.uniform else os.path.join(base, line['model'])
         self.sha256 = line.get('sha256')
         self.reference = os.path.join(base, line['reference']) if line.get('reference') else None
+        if self.reference:
+            # (the spec's content-addressed assets ride in the reference set, signed with it: docs/az.md 85)
+            from .spec_assets import read_assets, register_bytes
+            try:
+                register_bytes(read_assets(self.reference))
+            except (OSError, ValueError, RuntimeError) as e:
+                raise Fatal(f'job: the reference set\'s assets: {e}') from e
         r = line.get('rolling')
         if r not in (None, False, True):
             raise Fatal(f'job: rolling {r!r}: true or false')

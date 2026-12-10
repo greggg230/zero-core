@@ -24,7 +24,10 @@
 //!   networks (or a network and a bot), played as `Run.play_match` plays them, one result row per game;
 //! * `fuzz`: fuzz jobs - a game's fuzz loops over a lease's seeds in supervised chunk processes
 //!   (the game registers a [`fuzz::FuzzGame`]: `zero_worker::main_with`);
-//! * `selftest`: the per-machine check of a network's answers against torch's (`reference.npz`).
+//! * `selftest`: the per-machine check of a network's answers against torch's (`reference.npz`);
+//! * `assets`: a job's content-addressed files (`sha256:<hex>` in its spec) from its reference set or `--asset FILE`
+//!   (docs/az.md 85).
+pub mod assets;
 pub mod classify;
 pub mod cudagraph;
 pub mod eval;

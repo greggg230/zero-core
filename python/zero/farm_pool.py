@@ -360,7 +360,7 @@ def keep_rows(s, rows, widths=None):
     return out
 
 
-def play_settings(worker, build_id, cfg, d, log=None):
+def play_settings(worker, build_id, cfg, d, log=None, assets=None):
     """The self-play template's settings: the keys the worker build's own `check-config --json` calls `play` (what
     its self-play driver reads; never a trainer-only key or a path, which farm-release refuses in a template),
     checked again on their own, and giving the driver every setting gives (`driver-cfg`). A setting the build
@@ -368,7 +368,8 @@ def play_settings(worker, build_id, cfg, d, log=None):
     a worker build older than the pool's own settings). A build announcing the feature `setting_classes` checks the
     settings with the trainer's declared classes - its own table and the game package's - and the template carries
     them, signed with it (zero.farm_h2h.with_classes, docs/az.md 61): a game package's new trainer-only setting needs no
-    new worker build."""
+    new worker build. `assets` ({sha256: file}, docs/az.md 85): the files a content-addressed spec names, given to each
+    worker call as `--asset FILE` (none: the calls of before)."""
     from .farm_h2h import CLASSES_KEY, _stderr_log, config_refused, log_declared, with_classes, worker_json
     log = log or _stderr_log
     # (every refusal below is definitive - the build's own answer about these settings - so a Refused: the run's start
@@ -389,7 +390,9 @@ def play_settings(worker, build_id, cfg, d, log=None):
     run = with_classes(info, cfg)
     with open(full, 'w', encoding='utf-8') as f:
         json.dump(run, f)
-    rc, out, text = worker_json(worker, 'check-config', full, '--json')
+    from .spec_assets import asset_args
+    extra = asset_args(assets or {})
+    rc, out, text = worker_json(worker, 'check-config', full, '--json', *extra)
     if config_refused(rc, out, build_id, log):
         raise Refused(f'worker build {build_id} refuses the run\'s settings for self-play: {refusal_summary(out, text)}',
                       detail=text.strip()[-3000:])
@@ -401,13 +404,13 @@ def play_settings(worker, build_id, cfg, d, log=None):
     path = os.path.join(d, 'settings.json')
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(play, f)
-    rc, out, text = worker_json(worker, 'check-config', path, '--json')
+    rc, out, text = worker_json(worker, 'check-config', path, '--json', *extra)
     if rc != 0 or not isinstance(out, dict) or out.get('failures') or \
             any(s['status'] != 'play' for s in out.get('settings') or []):
         raise Refused(f'worker build {build_id} refuses the self-play job\'s own settings: {refusal_summary(out, text)}',
                       detail=text.strip()[-3000:])
-    a = worker_json(worker, 'driver-cfg', full, '--seed', '1', '--net', '0')
-    b = worker_json(worker, 'driver-cfg', path, '--seed', '1', '--net', '0')
+    a = worker_json(worker, 'driver-cfg', full, '--seed', '1', '--net', '0', *extra)
+    b = worker_json(worker, 'driver-cfg', path, '--seed', '1', '--net', '0', *extra)
     if a[0] != 0 or b[0] != 0 or a[2] != b[2]:
         raise Refused(f'worker build {build_id}: the template\'s play settings give another self-play driver than the '
                       f'run\'s settings (driver-cfg differs)', detail=f'{a[2][-1500:]}\n---\n{b[2][-1500:]}')
@@ -546,7 +549,12 @@ class Pool:
         self.definer = definer or self._define
         self.settings_of = settings_of or (lambda spec=None: play_settings(
             self.worker, self.build, dict(c) if spec is None else dict(c, spec=spec),
-            os.path.join(self.dir, 'settings'), self.log))
+            os.path.join(self.dir, 'settings'), self.log, **({'assets': self.assets} if self.assets else {})))
+        # (docs/az.md 85: a spec's content-addressed assets - sha256 -> local file, every one this pool's specs named;
+        # those put into this process's engine store; the farm form of each spec asked)
+        self.assets = {}
+        self.registered = set()
+        self.farm_specs = {}
         self.phase_specs = {}                      # iteration -> its phase spec, None = the run's (docs/az.md 52)
         self.dir = os.path.join(self.R.run, 'pool', self.farm)
         self.debug = os.path.join(self.R.run, 'debug', 'pool')
@@ -555,6 +563,7 @@ class Pool:
         self.seed = coordinator_seed(self.farm)
         from . import games as G
         self.spec = G.spec_json(c['spec'])
+        self.farm_run_spec = self._farm(c['spec'])[0]   # (the run's spec as a farm worker plays it: docs/az.md 85)
         self.players = [int(p) for p in c['players']]
         self.aux = bool(getattr(self.R, 'aux', None))
         # (lock order, module docstring: dmu -> RemotePlay.mu -> mu; never a RemotePlay call while holding mu)
@@ -646,19 +655,55 @@ class Pool:
             s = self.phase_specs.get(gen + 1)
         return s if s is not None else self.R.cfg['spec']
 
+    def _farm(self, spec):
+        """`spec` as a farm worker plays it (docs/az.md 85: the game package's `spec_assets`) -> (farm spec, its assets
+        {sha256: file}); the assets put into this process's engine store (the replay of its records needs them)."""
+        got = self.farm_specs.get(spec)
+        if got is None:
+            from .spec_assets import farm_spec, register
+            fs, assets = farm_spec(self.R.cfg['game'], spec)
+            new = {k: v for k, v in assets.items() if k not in self.registered}
+            register(new)
+            self.registered.update(new)
+            self.assets.update(assets)
+            got = self.farm_specs[spec] = (fs, assets)
+        return got
+
     def _play_of(self, spec):
         """The template's play settings for `spec`: the run's settings (`settings_of()`, as before) for the run's spec,
-        else the same with the spec replaced, checked by the worker build (`settings_of(spec)`)."""
-        if spec == self.R.cfg['spec']:
+        else the same with the spec replaced, checked by the worker build (`settings_of(spec)`) - the spec as a farm
+        worker plays it (`_farm`, docs/az.md 85: a spec without assets is itself)."""
+        fs, _ = self._farm(spec)
+        if spec == self.R.cfg['spec'] and fs == spec:
             return self.settings_of()
-        return self.settings_of(spec)
+        return self.settings_of(fs)
+
+    def _assets_of_spec(self, s):
+        """Before a record of the farm spec `s` replays: the assets of every gen defined with it put into this
+        process's store - from the gen's own reference set (written there at its publication, each checked against its
+        name), so a resumed pool replays a gen of an earlier process (docs/az.md 85)."""
+        from .spec_assets import read_assets, register_bytes
+        for g in self.st['gens'].values():
+            if g.get('spec') != s or not g.get('assets'):
+                continue
+            need = [sha for sha in g['assets'] if sha not in self.registered]
+            if not need:
+                continue
+            blobs = read_assets(g['reference'])
+            missing = [sha for sha in need if sha not in blobs]
+            if missing:
+                raise ValueError(f'{g["reference"]}: no asset {missing[0][:12]} its gen\'s spec names')
+            register_bytes({sha: blobs[sha] for sha in need})
+            self.registered.update(need)
 
     def known_spec(self, s):
         """The spec of a record's header among the specs this pool's gens were defined with (docs/az.md 52), as the
         run's text -> the text, or None."""
         want = _spec_value(s)
-        for x in [self.spec] + [g.get('spec') for g in self.st['gens'].values() if g.get('spec')]:
+        for x in [self.spec, self.farm_run_spec] + [g.get('spec') for g in self.st['gens'].values() if g.get('spec')]:
             if _spec_value(x) == want:
+                if x != self.spec:
+                    self._assets_of_spec(x)        # (a farm spec naming assets: docs/az.md 85)
                 return x
         return None
 
@@ -720,7 +765,7 @@ class Pool:
         logged and left to the pool's thread, which tries again. Only when the state has no template yet (a new pool,
         a fork's, or one whose check never passed): a resumed pool keeps its template, as before."""
         try:
-            self.st['play'] = self.settings_of()
+            self.st['play'] = self._play_of(self.R.cfg['spec'])
         except Refused as e:
             self.log(f'REFUSED at the run\'s start: {e.reason}'
                      + (f'\n{e.detail}' if e.detail else '') + f'\nFix: {e.fix}')
@@ -911,14 +956,20 @@ class Pool:
             return
         st = self.st
         if st.get('play') is None:
-            st['play'] = self.settings_of()
+            st['play'] = self._play_of(self.R.cfg['spec'])
             self._save()
         # (docs/az.md 52: a gen whose iteration plays another spec than the last definition's gets a template of its own;
         # a pool of the run's spec only never comes here)
         gspec = self._gen_spec(gen)
+        fspec, gassets = self._farm(gspec)         # (the spec as the farm plays it, its assets: docs/az.md 85)
         play = st['play']
-        if 'spec' in play and _spec_value(play['spec']) != _spec_value(gspec):
+        g = st['gens'].setdefault(str(gen), {})
+        if 'spec' in play and _spec_value(play['spec']) != _spec_value(fspec):
             play = st['play'] = self._play_of(gspec)
+            if gassets and st.get('definition'):
+                # (docs/az.md 85: a new template naming assets is signed only after its gen is current - a lease of
+                # the new template never starts on the previous gen, whose reference set lacks them)
+                g['put_first'] = True
             self._save()
             self.log(f'gen {gen}: the self-play template plays the game package\'s phase spec {hashlib.sha256(gspec.encode()).hexdigest()[:12]}')
         if not st.get('build_game'):
@@ -969,9 +1020,8 @@ class Pool:
                            f'{" ".join(str(v) for v in x["when"].values())})' for x in self.alternates)
             self.log(f'farm run {self.farm} created (worker build {self.build}, runtime {self.runtime}{alts}, '
                      f'min_agent {self.min_agent or "none"})')
-        g = st['gens'].setdefault(str(gen), {})
-        if gspec != self.R.cfg['spec'] and g.get('spec') != gspec:
-            g['spec'] = gspec                      # (the records of this gen's leases may carry it: known_spec)
+        if fspec != self.R.cfg['spec'] and g.get('spec') != fspec:
+            g['spec'] = fspec                      # (the records of this gen's leases may carry it: known_spec)
             self._save()
         if not g.get('model'):
             ckpt = model_path(self.R.run, gen)
@@ -983,6 +1033,15 @@ class Pool:
                 g['export_steps'] = ex['steps']
             self._save()
             self.log(f'gen {gen} exported ({g["export_s"]} s, {g["sha256"][:12]}){export_breakdown(ex)}')
+        if gassets and not g.get('assets'):
+            # (docs/az.md 85: the spec's assets in the gen's reference set, which the definition signs - a copy of its
+            # own beside the graph, the exporter's file untouched)
+            from .spec_assets import with_assets
+            dst = with_assets(g['reference'], gassets, os.path.join(os.path.dirname(g['model']), 'reference-assets.npz'))
+            g.update(reference=dst, reference_sha256=FD.file_sha256(dst), reference_size=os.path.getsize(dst),
+                     assets=sorted(gassets))
+            self._save()
+            self.log(f'gen {gen}: its reference set carries the spec\'s assets {", ".join(x[:12] for x in sorted(gassets))}')
         if self.variants and not g.get('variants'):
             # (rev 20: the gen's variants beside its graph, model-<name>.onnx; the reference serves them all)
             t0 = time.time()
@@ -1008,6 +1067,17 @@ class Pool:
                 self.client.put_artifact(vkeys[k], v['model'], v['sha256'])
             g['variants_uploaded'] = True
             self._save()
+        body = {'model': keys['model'], 'sha256': g['sha256'], 'reference': keys['reference'],
+                'reference_sha256': g['reference_sha256']}
+        if vkeys:                                  # (rev 20, 14.2: none - the body of before)
+            body['variants'] = {k: {'model': vkeys[k], 'sha256': v['sha256']} for k, v in g['variants'].items()}
+        if g.get('put_first') and not g.get('put'):
+            # (docs/az.md 85: the gen current before the definition of its new template - no lease meanwhile, as the
+            # current definition does not sign it)
+            self.client.call('PUT', f'/v1/admin/run/{self.farm}/checkpoint/{gen}', body=body)
+            g['put'] = True
+            self._save()
+            self.log(f'gen {gen} registered before its definition (a new template with assets)')
         d = g.get('definition')
         if not d or not d.get('published'):
             if not d:
@@ -1031,11 +1101,8 @@ class Pool:
             st['definition'] = {k: d[k] for k in ('version', 'sha256', 'key')}
             self._save()
             self.log(f'definition version {d["version"]} signs gen {gen}')
-        body = {'model': keys['model'], 'sha256': g['sha256'], 'reference': keys['reference'],
-                'reference_sha256': g['reference_sha256']}
-        if vkeys:                                  # (rev 20, 14.2: none - the body of before)
-            body['variants'] = {k: {'model': vkeys[k], 'sha256': v['sha256']} for k, v in g['variants'].items()}
-        self.client.call('PUT', f'/v1/admin/run/{self.farm}/checkpoint/{gen}', body=body)
+        if not g.get('put'):
+            self.client.call('PUT', f'/v1/admin/run/{self.farm}/checkpoint/{gen}', body=body)
         g['registered'] = True
         st['current_gen'] = gen
         self.t_reg = time.time()

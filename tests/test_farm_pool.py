@@ -611,6 +611,81 @@ def test_the_pool_follows_the_phase_spec_of_the_game_package(pool, monkeypatch):
         rp.close()
 
 
+def test_a_phase_spec_with_assets_ships_them_in_its_gens_reference_set(pool, monkeypatch, tmp_path):
+    """docs/az.md 85: a phase spec whose game package's `spec_assets` names a file - the template plays the farm spec,
+    the gen's reference set (a copy of the exporter's beside its graph) carries the file as asset_<sha256>, signed by the
+    definition, the worker's settings check gets the file (--asset), the gen is registered current BEFORE the definition
+    of its new template (no lease of that template on the previous gen), this process's engine store has it, and the
+    records played with the spec are accepted."""
+    from zero import package, spec_assets as SA
+    from zero.remoteplay import RemotePlay
+    fake, R, published = pool
+    asset = tmp_path / 'evaluator.json'
+    asset.write_bytes(b'{"a deck evaluator": [1, 2, 3]}' * 50)
+    sha = hashlib.sha256(asset.read_bytes()).hexdigest()
+    phase = '{"food": [20, 0]}'
+    monkeypatch.setitem(package.active().spec_assets, 'toy',
+                        lambda spec: (spec, {sha: str(asset)}) if spec == phase else (spec, {}))
+    checked = []
+
+    def play(worker, build, cfg, d, log=None, assets=None):
+        checked.append((cfg['spec'], dict(assets or {})))
+        return {'game': 'toy', 'spec': cfg['spec'], 'players': [2]}
+    monkeypatch.setattr(FP, 'play_settings', play)
+
+    def export(self, ckpt, gen, out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+        m, r = os.path.join(out_dir, 'model.onnx'), os.path.join(out_dir, 'reference.npz')
+        with open(m, 'wb') as f:
+            f.write(f'model of gen {gen}'.encode())
+        np.savez(r, meta=np.array(json.dumps({'gen': gen})), xs_off=np.arange(3))
+        return {'model': m, 'sha256': FD.file_sha256(m), 'model_size': os.path.getsize(m), 'reference': r,
+                'reference_sha256': FD.file_sha256(r), 'reference_size': os.path.getsize(r)}
+    monkeypatch.setattr(FP.Pool, '_export', export)
+    order = []
+    real_define = FP.Pool._define
+
+    def define(self, client, info):
+        order.append(('define', json.load(open(info['path'], encoding='utf-8'))['jobs']['selfplay']['settings']['spec'],
+                      sorted(fake.ckpts)))
+        return real_define(self, client, info)
+    monkeypatch.setattr(FP.Pool, '_define', define)
+    R.selfplay_spec = lambda it: phase if it >= 2 else R.cfg['spec']
+    seed = FP.coordinator_seed(FARM)
+    rp = RemotePlay(R, R.cfg['selfplay_remote'])
+    try:
+        rp.begin(1)
+        wait(lambda: 0 in fake.ckpts, 'gen 0 registered')
+        rp.accept_local(1, 24)
+        rp.end(1)
+        rp.begin(2)
+        wait(lambda: 1 in fake.ckpts and len(published) == 2, 'gen 1 registered and defined')
+        assert order == [('define', '', []), ('define', phase, [0, 1])], 'gen 1 current before its template is signed'
+        assert (phase, {sha: str(asset)}) in checked and ('', {}) in [(c[0], c[1]) for c in checked]
+        st = json.load(open(os.path.join(R.run, 'pool', FARM, 'state.json')))
+        g1 = st['gens']['1']
+        assert g1['assets'] == [sha] and g1['put'] and g1['put_first'] and 'assets' not in st['gens']['0']
+        assert os.path.basename(g1['reference']) == 'reference-assets.npz'
+        assert SA.read_assets(g1['reference']) == {sha: asset.read_bytes()}
+        with np.load(g1['reference']) as z:                  # (the exporter's arrays kept)
+            assert json.loads(str(z['meta'])) == {'gen': 1} and list(z['xs_off']) == [0, 1, 2]
+        assert published[1]['checkpoints']['1']['reference_sha256'] == FD.file_sha256(g1['reference'])
+        assert fake.ckpts[1]['reference_sha256'] == FD.file_sha256(g1['reference'])
+        assert fake.objects[f'ckpt/{FARM}/1/reference.npz'] == open(g1['reference'], 'rb').read()
+        assert sha in G.engine().asset_shas()
+        games = farm_games(6, seed, net=1, spec=phase)
+        fake.add('m_a', [[0, max(g for g, _, _ in games) + 1]], records_file(header(seed, spec=phase),
+                                                                              [t for _, t, _ in games]), gen=1)
+        wait(lambda: rp.need(2) == 24 - 6, 'the phase spec\'s games accepted')
+    finally:
+        rp.close()
+    # a reference set whose asset bytes are not their name's: refused
+    bad = tmp_path / 'bad.npz'
+    np.savez(bad, **{f'asset_{sha}': np.frombuffer(b'other bytes', np.uint8)})
+    with pytest.raises(ValueError, match='another sha256'):
+        SA.read_assets(str(bad))
+
+
 def test_a_remote_worker_takes_the_phase_spec(monkeypatch):
     """docs/az.md 52: a remote self-play worker's `phase` message may carry the phase's spec - the setups it queues
     from then on play it; without the key, the run's."""

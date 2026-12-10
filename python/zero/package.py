@@ -180,6 +180,11 @@ class GamePackage:
                     rows and records list their episodes. Only counting reads it (`zero.games.single_games`: the
                     metrics' `single_games`, the farm pool's ack); an unknown count is reported as not counted,
                     never estimated
+    spec_assets     game -> fn(spec JSON) -> (farm spec JSON, {sha256 hex: local file}), or 'module:attr' (docs/az.md
+                    85): the spec a farm worker plays - every file the game reads named by its content address
+                    (`sha256:<hex>`) instead of a path - and those files, shipped in each gen's reference set. It
+                    must be exact: the farm spec plays the very same games given the same bytes. Default none: the
+                    spec as it is, no assets
     """
 
     def __init__(self, name, title, root, engine=None, run_module=None, game='toy', specs=None,
@@ -189,7 +194,7 @@ class GamePackage:
                  replay_aux=None, readers=None, remote_eval_files=None, settings=None, selfplay_specs=None,
                  remote_eval_inputs=None, evals_every=None, companion=None, on_fork=None, engine_paths=None,
                  setting_classes=None, h2h_backend=None, farm_build=None, game_aliases=None, row_selectors=None,
-                 id_games=None):
+                 id_games=None, spec_assets=None):
         self.name = name
         self.title = title
         self.root = os.path.abspath(root)
@@ -244,6 +249,7 @@ class GamePackage:
             self.game_aliases[g] = {'layout': rev, 'before': before}
         self.row_selectors = dict(row_selectors or {})
         self.id_games = dict(id_games or {})
+        self.spec_assets = dict(spec_assets or {})
         for k, c in self.setting_classes.items():
             if k not in self.settings:
                 raise ValueError(f'{name}: setting_classes names {k!r}, which is not one of the package\'s settings')
@@ -325,6 +331,13 @@ class GamePackage:
         f = self.selfplay_specs.get(game)
         if isinstance(f, str):
             f = self.selfplay_specs[game] = resolve(f)
+        return f
+
+    def spec_assets_fn(self, game):
+        """`game`'s hook fn(spec JSON) -> (farm spec JSON, {sha256: file}) (`spec_assets`, docs/az.md 85), or None."""
+        f = self.spec_assets.get(game)
+        if isinstance(f, str):
+            f = self.spec_assets[game] = resolve(f)
         return f
 
     def remote_eval_inputs_of(self, game, run, it):

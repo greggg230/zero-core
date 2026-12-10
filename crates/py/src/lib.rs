@@ -105,6 +105,8 @@ pub fn init_module(m: &Bound<'_, PyModule>, games: &'static [GameEntry]) -> PyRe
     m.add_function(wrap_pyfunction!(game_seed_of, m)?)?;
     m.add_function(wrap_pyfunction!(pack_sparse_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(pack_tail_tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(asset_put, m)?)?;
+    m.add_function(wrap_pyfunction!(asset_shas, m)?)?;
     m.add("MAX_SEATS", MAX_SEATS)?;
     m.add("BELIEF_CLIP", BELIEF_CLIP)?;
     Ok(())
@@ -263,6 +265,19 @@ fn info_dict<'py>(py: Python<'py>, i: &GameInfo) -> PyResult<Bound<'py, PyDict>>
     d.set_item("max_row_tokens", i.max_row_tokens)?;
     d.set_item("head_tokens", i.head_tokens)?;
     Ok(d)
+}
+
+/// Put a file's bytes into this module's content-addressed store (docs/az.md 85: a spec naming `sha256:<hex>`) -> the
+/// sha256 (hex).
+#[pyfunction]
+fn asset_put(data: &[u8]) -> String {
+    zero_search::assets::put(data.to_vec())
+}
+
+/// The sha256s of this module's content-addressed assets (docs/az.md 85), sorted.
+#[pyfunction]
+fn asset_shas() -> Vec<String> {
+    zero_search::assets::shas()
 }
 
 /// The root minimum visits a search takes (`driver::root_floor`, docs/search.md 3.5): `k` for a
