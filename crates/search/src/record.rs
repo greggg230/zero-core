@@ -513,6 +513,8 @@ fn replay_core<G: SearchGame>(spec: &G::Spec, o: &Map<String, Value>, aux: bool,
         return Err(format!("record: {} game {}, the record {} episodes", G::NAME, if chained { "chains its episodes" } else { "does not chain episodes" }, if eps.is_empty() { "lists no" } else { "lists" }));
     }
     let mut records: Vec<Record> = Vec::with_capacity(ns);
+    // (the seats' prefix stores, docs/az.md 88: the driver's own dedupe of the same rows, reset at each episode)
+    let mut pd = crate::tail::PrefixDedup::new(G::TAILS, G::PREFIX_SEGS);
     let mut legal: Vec<u16> = Vec::new();
     let mut chance: Vec<u64> = Vec::new();
     let (mut j, mut pk) = (0usize, 0usize);
@@ -560,6 +562,7 @@ fn replay_core<G: SearchGame>(spec: &G::Spec, o: &Map<String, Value>, aux: bool,
             if !G::TAILS.is_empty() && G::HEAD_TOKENS + tail.len() > G::MAX_ROW_TOKENS {
                 return Err(format!("record: sample {j} (step {k}): a row of capacity {} > max_row_tokens {} (the driver aborts such a game: no samples)", G::HEAD_TOKENS + tail.len(), G::MAX_ROW_TOKENS));
             }
+            let tail = pd.split(p, tail);
             let mut a = Vec::new();
             if aux {
                 a.resize(G::aux_width(), 0.0);
@@ -606,6 +609,7 @@ fn replay_core<G: SearchGame>(spec: &G::Spec, o: &Map<String, Value>, aux: bool,
                 };
                 ep += 1;
                 ep_first = j;
+                pd.reset();
             }
             Value::String(payload) => {
                 if g.to_move().is_none() {

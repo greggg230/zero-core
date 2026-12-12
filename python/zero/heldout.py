@@ -225,13 +225,13 @@ def make(src, out, rows=8192, seed=0):
     if aw and bool(W.aux_mask.all()):
         s['aux'] = W.aux
     if W.tail is not None:
-        s.update(t_off=W.tail.off, t_seg=W.tail.seg, t_slot=W.tail.slot, t_val=W.tail.val)
+        s.update(W.tail.sample_arrays())          # (prefix stores too, docs/az.md 88)
     if W.ov is not None:
         s.update(ov_off=W.ov.off, ov_opt=W.ov.opt, ov_tok=W.ov.tok)
     iters = sorted({m.get('iter') for m in metas if m.get('iter') is not None})
     meta = {k: metas[0][k] for k in ('game', 'features', 'actions') if k in metas[0]}
     if lay:
-        meta.update({k: metas[0][k] for k in ('t_segs', 'option_pointers', 'max_row_tokens') if k in metas[0]},
+        meta.update({k: metas[0][k] for k in ('t_segs', 'option_pointers', 'max_row_tokens', 'p_segs') if k in metas[0]},
                     x_format='sparse')
     meta['heldout'] = {'from': iters[0] if len(iters) == 1 else iters, 'paths': [os.path.basename(p) for p in paths],
                        'rows': int(W.N), 'of': int(W.loaded), 'seed': int(seed)}

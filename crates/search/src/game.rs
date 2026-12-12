@@ -92,6 +92,10 @@ pub trait SearchGame: Clone + Send + Sync + 'static {
     }
     /// Tail segments (docs/search.md 1.4). Default: none - every path below is the path of before.
     const TAILS: &'static [TailSeg] = &[];
+    /// Prefix segments (docs/az.md 88): tail segments (the last of `TAILS`, ascending) whose tokens a seat's rows of one
+    /// game hold append-only (a game's history) - the driver keeps them once per seat and game (`tail::PrefixDedup`)
+    /// and its samples reference them (`p_store` / `p_len` / `ps_*`). Default: none - every path the path of before.
+    const PREFIX_SEGS: &'static [u16] = &[];
     /// The rows carry pointer overrides (`option_overrides`). Default false.
     const OPTION_POINTERS: bool = false;
     /// A row's capacity 1 + Σ head slots + its tail tokens may not pass this (docs/search.md 2.15). Required finite

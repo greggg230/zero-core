@@ -23,7 +23,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyList, PyString, PyTuple};
 use serde_json::{Map, Value};
 
-use zero_search::driver::{noresign_pick, root_floor, sample_arrays_rows, view_pick, Batch, DriverCfg, Record, Select, BELIEF_CLIP};
+use zero_search::driver::{noresign_pick, root_floor, sample_arrays_prefix, view_pick, Batch, DriverCfg, Record, Select, BELIEF_CLIP};
 use zero_search::settings::{self, DriverArgs};
 use zero_search::dynapi::{boxed_driver, boxed_game, game_info, DynDriver, DynGame, DynLook, DynTree, GameInfo};
 use zero_search::lookahead::{LookCfg, Outcome};
@@ -264,6 +264,7 @@ fn info_dict<'py>(py: Python<'py>, i: &GameInfo) -> PyResult<Bound<'py, PyDict>>
     d.set_item("option_pointers", i.option_pointers)?;
     d.set_item("max_row_tokens", i.max_row_tokens)?;
     d.set_item("head_tokens", i.head_tokens)?;
+    d.set_item("prefix_segs", i.prefix_segs.clone())?;
     Ok(d)
 }
 
@@ -948,15 +949,17 @@ pub struct PySearchDriver {
 }
 
 /// Which variable-length arrays a game's batches and samples carry (docs/search.md 2.15).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RowKinds {
     tails: bool,
     pointers: bool,
+    /// The game's prefix segments (docs/az.md 88): the samples keep their tokens in stores (`p_*` / `ps_*`).
+    prefix: std::sync::Arc<[u16]>,
 }
 
 impl RowKinds {
     fn of(i: &GameInfo) -> RowKinds {
-        RowKinds { tails: !i.tails.is_empty(), pointers: i.option_pointers }
+        RowKinds { tails: !i.tails.is_empty(), pointers: i.option_pointers, prefix: i.prefix_segs.clone().into() }
     }
 }
 
@@ -1145,14 +1148,14 @@ impl PySearchDriver {
             a.set_item("net", recs.iter().map(|r| r.net).collect::<Vec<u32>>().into_pyarray(py))?;
             return Ok((out, texts, Some(a.into_any().unbind())));
         }
-        let s = samples_dict(py, recs, self.nfeat, self.rows)?;
+        let s = samples_dict(py, recs, self.nfeat, self.rows.clone())?;
         Ok((out, texts, s))
     }
 
     /// Training sample arrays (docs/search.md 2.4) or None.
     fn take_samples(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
         self.need_rows("take_samples")?;
-        samples_dict(py, self.d.take_samples(), self.nfeat, self.rows)
+        samples_dict(py, self.d.take_samples(), self.nfeat, self.rows.clone())
     }
 
     /// The training records as the driver holds them, or None (docs/search.md 2.4): take_samples
@@ -1165,7 +1168,7 @@ impl PySearchDriver {
         if recs.is_empty() {
             return Ok(None);
         }
-        Ok(Some(PySampleRecords::new(recs, self.nfeat, self.rows)))
+        Ok(Some(PySampleRecords::new(recs, self.nfeat, self.rows.clone())))
     }
 
     /// Throughput counters.
@@ -1303,7 +1306,7 @@ fn samples_dict(py: Python<'_>, recs: Vec<Record>, f: usize, rows: RowKinds) -> 
         return Ok(None);
     }
     let s = py.allow_threads(move || {
-        let s = sample_arrays_rows(&recs, f, rows.tails, rows.pointers);
+        let s = sample_arrays_prefix(&recs, f, rows.tails, rows.pointers, &rows.prefix);
         drop(recs);
         s
     });
@@ -1329,6 +1332,17 @@ fn samples_dict(py: Python<'_>, recs: Vec<Record>, f: usize, rows: RowKinds) -> 
         a.set_item("t_seg", s.t_seg.into_pyarray(py))?;
         a.set_item("t_slot", s.t_slot.into_pyarray(py))?;
         a.set_item("t_val", s.t_val.into_pyarray(py))?;
+    }
+    if !s.p_segs.is_empty() {
+        // prefix segments (docs/az.md 88): the rows' prefix tokens by reference to stores local to this dict
+        a.set_item("p_segs", s.p_segs.into_pyarray(py))?;
+        a.set_item("p_store", s.p_store.into_pyarray(py))?;
+        a.set_item("p_len", s.p_len.into_pyarray(py))?;
+        a.set_item("ps_off", s.ps_off.into_pyarray(py))?;
+        a.set_item("ps_slot", s.ps_slot.into_pyarray(py))?;
+        a.set_item("ps_nz", s.ps_nz.into_pyarray(py))?;
+        a.set_item("ps_col", s.ps_col.into_pyarray(py))?;
+        a.set_item("ps_val", s.ps_val.into_pyarray(py))?;
     }
     if s.pointers {
         a.set_item("ov_off", s.ov_off.into_pyarray(py))?;
@@ -1585,9 +1599,9 @@ impl PySampleRecords {
             )));
         }
         self.used = true;
-        let (nfeat, rows) = (self.nfeat, self.rows);
+        let (nfeat, rows) = (self.nfeat, self.rows.clone());
         let mut rest = std::mem::take(&mut self.recs).into_iter();
-        Ok(sizes.iter().map(|&k| PySampleRecords::new(rest.by_ref().take(k).collect(), nfeat, rows)).collect())
+        Ok(sizes.iter().map(|&k| PySampleRecords::new(rest.by_ref().take(k).collect(), nfeat, rows.clone())).collect())
     }
 
     /// take_samples' dict of these records (docs/search.md 2.4), built off the GIL; once (a second
@@ -1595,7 +1609,7 @@ impl PySampleRecords {
     fn arrays(&mut self, py: Python<'_>) -> PyResult<Option<PyObject>> {
         self.check()?;
         self.used = true;
-        samples_dict(py, std::mem::take(&mut self.recs), self.nfeat, self.rows)
+        samples_dict(py, std::mem::take(&mut self.recs), self.nfeat, self.rows.clone())
     }
 }
 

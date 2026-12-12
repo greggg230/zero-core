@@ -1945,6 +1945,9 @@ struct Slot<G: SearchGame> {
     ext_moves: u32,
     steps: u64,
     records: Vec<Held>,
+    /// The seats' prefix stores of the records (docs/az.md 88; nothing without `SearchGame::PREFIX_SEGS`): reset with
+    /// `records`.
+    pub(crate) pdedup: crate::tail::PrefixDedup,
     rq: Vec<Option<[f64; MAX_SEATS]>>,
     /// Value-only records waiting for their observer's next search (`ViewTarget::NextQ`):
     /// (record index, observer seat).
@@ -2054,6 +2057,7 @@ impl<G: SearchGame> Slot<G> {
             ext_moves: 0,
             steps: 0,
             records: Vec::new(),
+            pdedup: crate::tail::PrefixDedup::new(G::TAILS, G::PREFIX_SEGS),
             rq: Vec::new(),
             view_wait: Vec::new(),
             pending: None,
@@ -2543,6 +2547,7 @@ impl<G: SearchGame> Driver<G> {
         // (a dropped game's failure names where it panicked: docs/search.md 2.18)
         crate::panic_site::install();
         // R3 (docs/search.md 2.15): a game with tail segments declares a finite row limit
+        const { assert!(crate::tail::prefix_segs_ok(G::TAILS, G::PREFIX_SEGS), "PREFIX_SEGS must be the last TAILS segments, ascending (docs/az.md 88)") };
         const { assert!(G::TAILS.is_empty() || (G::MAX_ROW_TOKENS != usize::MAX && G::HEAD_TOKENS > 0 && G::HEAD_TOKENS <= G::MAX_ROW_TOKENS), "a game with TAILS must set a finite MAX_ROW_TOKENS and its HEAD_TOKENS (1 + every segment's head slots, at most MAX_ROW_TOKENS)") };
         if let Some(m) = cfg.max_row_tokens {
             if m > G::MAX_ROW_TOKENS {
@@ -3446,6 +3451,17 @@ pub struct SampleArrays {
     pub ov_off: Vec<i64>,
     pub ov_opt: Vec<i32>,
     pub ov_tok: Vec<i64>,
+    /// Prefix segments (docs/az.md 88; `sample_arrays_prefix` with a game's `PREFIX_SEGS`, else empty): the `t_*`
+    /// arrays hold each row's other tokens, and row r's prefix tokens are the first `p_len[r * K + k]` tokens of store
+    /// `p_store[r]`'s (-1: none) segment list k - `tail::prefix_arrays`' arrays, the stores local to these rows.
+    pub p_segs: Vec<u16>,
+    pub p_store: Vec<i32>,
+    pub p_len: Vec<u32>,
+    pub ps_off: Vec<i64>,
+    pub ps_slot: Vec<u32>,
+    pub ps_nz: Vec<i64>,
+    pub ps_col: Vec<u16>,
+    pub ps_val: Vec<f32>,
 }
 
 /// `sample_arrays_rows` of a game without tails or pointer overrides; a record with either is refused (a panic:
@@ -3456,8 +3472,15 @@ pub fn sample_arrays(recs: &[Record], f: usize) -> SampleArrays {
 
 /// Training sample arrays of `records` of a game with tails (`tails`: the `t_*` arrays, `t_off` n + 1 entries even
 /// if every tail is empty) and / or pointer overrides (`pointers`: the `ov_*` arrays; docs/search.md 2.15). A
-/// record carrying what its flag leaves out is refused (a panic: never a silent drop).
+/// record carrying what its flag leaves out is refused (a panic: never a silent drop). A record's prefix tokens
+/// (docs/az.md 88) are in its `t_*` tokens here (the full rows: `sample_arrays_prefix` keeps them apart).
 pub fn sample_arrays_rows(recs: &[Record], f: usize, tails: bool, pointers: bool) -> SampleArrays {
+    sample_arrays_prefix(recs, f, tails, pointers, &[])
+}
+
+/// `sample_arrays_rows` with the prefix segments `pre` (a game's `SearchGame::PREFIX_SEGS`, docs/az.md 88) apart:
+/// the `p_*` / `ps_*` arrays (`SampleArrays::p_segs` = `pre`). Empty `pre`: every row's full tail in `t_*`.
+pub fn sample_arrays_prefix(recs: &[Record], f: usize, tails: bool, pointers: bool, pre: &[u16]) -> SampleArrays {
     let n = recs.len();
     let aw = recs.first().map_or(0, |r| r.aux.len());
     let mut s = SampleArrays {
@@ -3484,7 +3507,16 @@ pub fn sample_arrays_rows(recs: &[Record], f: usize, tails: bool, pointers: bool
         ov_off: Vec::new(),
         ov_opt: Vec::new(),
         ov_tok: Vec::new(),
+        p_segs: Vec::new(),
+        p_store: Vec::new(),
+        p_len: Vec::new(),
+        ps_off: Vec::new(),
+        ps_slot: Vec::new(),
+        ps_nz: Vec::new(),
+        ps_col: Vec::new(),
+        ps_val: Vec::new(),
     };
+    let apart = tails && !pre.is_empty();
     if tails {
         s.t_off.push(0);
     }
@@ -3506,9 +3538,16 @@ pub fn sample_arrays_rows(recs: &[Record], f: usize, tails: bool, pointers: bool
         assert_eq!(r.aux.len(), aw, "records with different auxiliary target widths");
         s.aux.extend_from_slice(&r.aux);
         if tails {
-            s.t_seg.extend_from_slice(&r.tail.seg);
-            s.t_slot.extend_from_slice(&r.tail.slot);
-            s.t_val.extend_from_slice(&r.tail.val);
+            if r.tail.pre.is_some() && !apart {
+                let t = r.tail.full();
+                s.t_seg.extend_from_slice(&t.seg);
+                s.t_slot.extend_from_slice(&t.slot);
+                s.t_val.extend_from_slice(&t.val);
+            } else {
+                s.t_seg.extend_from_slice(&r.tail.seg);
+                s.t_slot.extend_from_slice(&r.tail.slot);
+                s.t_val.extend_from_slice(&r.tail.val);
+            }
             s.t_off.push(s.t_seg.len() as i64);
         } else {
             assert!(r.tail.is_empty(), "sample_arrays: a record with tail tokens for arrays without tails");
@@ -3523,6 +3562,17 @@ pub fn sample_arrays_rows(recs: &[Record], f: usize, tails: bool, pointers: bool
             assert!(r.ov.is_empty(), "sample_arrays: a record with pointer overrides for arrays without them");
         }
     }
+    if apart {
+        let p = crate::tail::prefix_arrays(recs.iter().map(|r| &r.tail), pre.len(), |v| v, |_| false);
+        s.p_segs = pre.to_vec();
+        s.p_store = p.store;
+        s.p_len = p.len;
+        s.ps_off = p.off;
+        s.ps_slot = p.slot;
+        s.ps_nz = p.nz;
+        s.ps_col = p.col;
+        s.ps_val = p.val;
+    }
     s
 }
 
@@ -3532,6 +3582,10 @@ mod tests;
 #[cfg(test)]
 #[path = "driver/tests/tail.rs"]
 mod tail_tests;
+// prefix segments: the seats' stores of history tokens (docs/az.md 88)
+#[cfg(test)]
+#[path = "driver/tests/prefix.rs"]
+mod prefix_tests;
 // game records of variable-length rows (docs/search.md 2.15, 2.17)
 #[cfg(test)]
 #[path = "driver/tests/trace_tail.rs"]

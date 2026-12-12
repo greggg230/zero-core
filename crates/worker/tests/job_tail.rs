@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
-use zero_search::toy_tail::{TailGame, TailWideGame};
+use zero_search::toy_tail::{TailGame, TailHistGame, TailWideGame};
 use zero_search::SearchGame;
 use zero_worker::job::{run_job, Control, EvalKind, Job, Progress, Sink};
 use zero_worker::npz::read_npz;
@@ -18,6 +18,7 @@ use zero_worker::GameEntry;
 
 static TAIL: GameEntry = GameEntry::of::<TailGame>("toy_tail");
 static WIDE: GameEntry = GameEntry::of::<TailWideGame>("toy_tail_wide");
+static HIST: GameEntry = GameEntry::of::<TailHistGame>("toy_tail_hist");
 
 #[derive(Default)]
 struct Events(Mutex<Vec<Value>>);
@@ -198,4 +199,92 @@ fn new_tail_segments_need_no_worker_change() {
         }
     }
     assert_eq!(segs, (0u16..22).collect(), "tokens of every segment among the rows");
+}
+
+#[test]
+fn prefix_shards_are_format_v3_and_rebuild_every_row() {
+    // toy_tail_hist (prefix segments `moves`, `markh`; docs/az.md 88): format v3 (meta p_segs, the members p_store ..
+    // ps_val after ov_tok, the own tokens' floats sparse: t_nnz / t_col / t_val, docs/az.md 88.2), each row rebuilt from
+    // its own tokens and its store's = its replayed row (float16) bit for bit, each history token stored once per
+    // seat's store, and the records replay to the shards' arrays byte for byte
+    let d = tmp("hist");
+    let j = job_of("toy_tail_hist", &d, r#"{"items0": 5}"#, 12, true);
+    let o = run_of(&HIST, &j).unwrap();
+    assert_eq!(o.reason, "done");
+    assert!(!o.shards.is_empty() && o.records.len() == o.shards.len());
+    let fmt = zero_worker::shard::RowsFmt::of(&(HIST.info)()).unwrap();
+    let width = |s: u16| TailHistGame::TAILS.iter().find(|t| t.seg == s).unwrap().width;
+    let (mut rows, mut pre_tokens, mut stored) = (0usize, 0usize, 0usize);
+    for (rw, sw) in o.records.iter().zip(&o.shards) {
+        let z = read_npz(&sw.path).unwrap();
+        let meta: Value = serde_json::from_str(&z["meta"].text().unwrap()).unwrap();
+        assert_eq!(meta["x_version"], json!(3));
+        assert_eq!(meta["p_segs"], json!([2, 3]));
+        let names = ["t_ptr", "t_seg", "t_slot", "t_nnz", "t_col", "t_val", "ov_ptr", "ov_opt", "ov_tok", "p_store", "p_len", "ps_off", "ps_slot", "ps_nnz", "ps_col", "ps_val"];
+        let descr: Vec<&str> = names.iter().map(|n| z[*n].descr.as_str()).collect();
+        assert_eq!(descr, ["<i8", "<u2", "<u4", "<u2", "<u2", "<f2", "<i8", "<i4", "<i8", "<i4", "<u4", "<i8", "<u4", "<u2", "<u2", "<f2"]);
+        let (h, lines) = read_records(&rw.path);
+        let games: Vec<zero_worker::shard::GameSamples> = lines
+            .iter()
+            .map(|l| {
+                let rp = zero_search::record::replay_json::<TailHistGame>(h["spec"].as_str().unwrap(), l, false).unwrap();
+                zero_worker::shard::GameSamples { gid: rp.gid, records: rp.records }
+            })
+            .filter(|g| !g.records.is_empty())
+            .collect();
+        let (arrays, _, probs) = zero_worker::shard::shard_arrays(&games, TailHistGame::NUM_FEATURES, true, Some(&fmt)).unwrap();
+        assert!(probs.is_empty());
+        assert_eq!(z.len() - 1, arrays.len());
+        for (name, a) in &arrays {
+            assert_eq!(z[*name].data, a.data, "{name}: rebuilt rows == the shard's");
+        }
+        // every row rebuilt from the shard = its replayed full row (float16)
+        let (tp, ts, tl, tn, tc, tv) = (z["t_ptr"].i64s().unwrap(), z["t_seg"].i64s().unwrap(), z["t_slot"].i64s().unwrap(), z["t_nnz"].i64s().unwrap(), z["t_col"].i64s().unwrap(), z["t_val"].u16s().unwrap());
+        let (st, pl, po, psl, pnn, pc, pv) = (z["p_store"].i64s().unwrap(), z["p_len"].i64s().unwrap(), z["ps_off"].i64s().unwrap(), z["ps_slot"].i64s().unwrap(), z["ps_nnz"].i64s().unwrap(), z["ps_col"].i64s().unwrap(), z["ps_val"].u16s().unwrap());
+        let pnz: Vec<i64> = std::iter::once(0).chain(pnn.iter().scan(0i64, |a, &c| {
+            *a += c;
+            Some(*a)
+        })).collect();
+        assert!(tv.iter().chain(pv.iter()).all(|&h| h != 0), "a stored +0");
+        stored += psl.len();
+        let recs: Vec<&zero_search::driver::Record> = games.iter().flat_map(|g| g.records.iter()).collect();
+        let mut fo = 0usize;
+        for (r, rec) in recs.iter().enumerate() {
+            let full = rec.tail.full();
+            pre_tokens += rec.tail.pre.as_ref().map_or(0, |p| p.tokens());
+            let mut seg = Vec::new();
+            let mut slot = Vec::new();
+            let mut val: Vec<u16> = Vec::new();
+            for t in tp[r] as usize..tp[r + 1] as usize {
+                let w = width(ts[t] as u16);
+                seg.push(ts[t] as u16);
+                slot.push(tl[t] as u32);
+                let o = val.len();
+                val.resize(o + w, 0);
+                for _ in 0..tn[t] {
+                    val[o + tc[fo] as usize] = tv[fo];
+                    fo += 1;
+                }
+            }
+            if st[r] >= 0 {
+                let s = st[r] as usize;
+                for k in 0..2 {
+                    let w = width(fmt.prefix[k]);
+                    for tok in po[s * 2 + k] as usize..po[s * 2 + k] as usize + pl[r * 2 + k] as usize {
+                        seg.push(fmt.prefix[k]);
+                        slot.push(psl[tok] as u32);
+                        let o = val.len();
+                        val.resize(o + w, 0);
+                        for q in pnz[tok] as usize..pnz[tok + 1] as usize {
+                            val[o + pc[q] as usize] = pv[q];
+                        }
+                    }
+                }
+            }
+            assert_eq!((seg, slot), (full.seg.clone(), full.slot.clone()), "row {r}");
+            assert_eq!(val, full.val.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect::<Vec<_>>(), "row {r}");
+            rows += 1;
+        }
+    }
+    assert!(rows > 50 && stored * 4 < pre_tokens, "{rows} rows: {stored} stored history tokens for {pre_tokens}");
 }

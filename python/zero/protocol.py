@@ -39,6 +39,12 @@ generic logit). `LeafBatch.tail` / `.ov` are them as `rows.Tail` / `rows.Overrid
 stays the head (densification never touches the tail). Sample dicts carry the same keys (N rows). A game without
 them has none of these keys.
 
+Prefix segments (a game's `prefix_segs`, docs/az.md 88: its history): sample dicts (never batches) keep the rows'
+prefix-segment tokens once per seat's store - `p_segs` uint16 [K], `p_store` int32 [N], `p_len` uint32 [N * K],
+`ps_off` int64 [S * K + 1], `ps_slot` uint32, `ps_nz` int64, `ps_col` uint16, `ps_val` f32 (`rows.PREFIX_KEYS`, the
+format in zero/rows.py) - and `t_*` then hold each row's other tokens. `concat_samples` appends the stores (indexes
+re-based), `take_rows` keeps the referenced ones (canonical), `rows.Tail.from_arrays` gives the full rows.
+
 An external batch ('ext') holds B requests: `states` (list of str: the game's
 `export_state()`), `player`, `n_players`, `gid`; the answer is one payload string per request
 (applied by `SearchGame::apply_external`).
@@ -64,12 +70,15 @@ ALL_SAMPLE_KEYS = SAMPLE_KEYS + OPTIONAL_SAMPLE_KEYS
 # (`take_rows`, `concat_samples` re-offset them); present together, in a game with tails / pointer overrides only
 TAIL_SAMPLE_KEYS = ('t_off', 't_seg', 't_slot', 't_val')
 OV_SAMPLE_KEYS = ('ov_off', 'ov_opt', 'ov_tok')
+# prefix segments' stores (docs/az.md 88; a game with `prefix_segs` only): with the tail's keys
+PREFIX_SAMPLE_KEYS = ('p_segs', 'p_store', 'p_len', 'ps_off', 'ps_slot', 'ps_nz', 'ps_col', 'ps_val')
 ROW_SAMPLE_KEYS = TAIL_SAMPLE_KEYS + OV_SAMPLE_KEYS
+CSR_SAMPLE_KEYS = ROW_SAMPLE_KEYS + PREFIX_SAMPLE_KEYS     # (every key never sliced by row index)
 
 
 def has_rows(s):
     """Whether a batch / sample dict carries variable-length rows (any tail or override key)."""
-    return s is not None and any(k in s for k in ROW_SAMPLE_KEYS)
+    return s is not None and any(k in s for k in CSR_SAMPLE_KEYS)
 
 
 class LeafBatch:
@@ -193,7 +202,15 @@ def validate_rows(a, B, nopt, tails=None):
         assert a['t_seg'].dtype == np.uint16 and a['t_slot'].dtype == np.uint32 and a['t_val'].dtype == np.float32
         assert int(off[-1]) == len(a['t_seg']) == len(a['t_slot'])
         assert tails, 'a tail without its tail segments'
-        from .rows import Tail
+        from .rows import Prefix, Tail
+        if 'p_store' in a or any(k in a for k in PREFIX_SAMPLE_KEYS):
+            # (prefix stores, docs/az.md 88: their arrays' consistency, no own token of a prefix segment)
+            assert all(k in a for k in PREFIX_SAMPLE_KEYS), 'prefix stores without all their arrays'
+            assert a['p_store'].dtype == np.int32 and a['p_len'].dtype == np.uint32 and a['ps_off'].dtype == np.int64 \
+                and a['ps_slot'].dtype == np.uint32 and a['ps_nz'].dtype == np.int64 and a['ps_col'].dtype == np.uint16 \
+                and a['ps_val'].dtype == np.float32 and a['p_segs'].dtype == np.uint16
+            from .rows import PTail
+            PTail(Tail.from_arrays(a, tails, full=False), Prefix.from_arrays(a, tails))    # (own tokens, stores: checked)
         t = Tail.from_arrays(a, tails)          # (widths: every token's segment a tail segment, the floats' count)
         t.check()                               # (sorted (seg, slot), no duplicate, slot >= head)
     if 'ov_off' in a or any(k in a for k in OV_SAMPLE_KEYS):
@@ -263,6 +280,8 @@ def concat_samples(parts):
             raise ValueError(f'concat_samples: {keys} in some parts only')
         if all(have):
             out.update(_concat_csr(parts, keys))
+    if any('p_store' in p for p in parts):
+        out.update(_concat_prefix(parts))
     for k in ALL_SAMPLE_KEYS:
         if k == 'opt_off':
             offs, base = [np.zeros(1, np.int64)], 0
@@ -275,6 +294,20 @@ def concat_samples(parts):
                 raise ValueError(f'concat_samples: {k!r} in some parts only')
             out[k] = np.concatenate([p[k] for p in parts])
     return out
+
+
+def _concat_prefix(parts):
+    """The prefix stores of sample dicts (docs/az.md 88), concatenated: each part's stores after the ones before (row
+    store indexes, list and non-zero offsets re-based); a part without them (its rows' full tails in `t_*`) has rows
+    without a store."""
+    from .rows import Prefix
+    have = [p for p in parts if 'p_store' in p]
+    segs = np.asarray(have[0]['p_segs'], np.uint16)
+    if any(not np.array_equal(np.asarray(p['p_segs'], np.uint16), segs) for p in have):
+        raise ValueError('concat_samples: parts of different prefix segments')
+    dt = np.asarray(have[0]['ps_val']).dtype
+    return Prefix.concat([Prefix.from_arrays(p, None) if 'p_store' in p else Prefix.empty(len(p['player']), segs, None, dt)
+                          for p in parts]).arrays()
 
 
 def _concat_csr(parts, keys):
@@ -299,7 +332,7 @@ def take_rows(s, a, b, widths=None):
             out[k] = (off[a:b + 1] - lo).astype(np.asarray(v).dtype)
         elif k in ('opt_action', 'pi'):
             out[k] = v[lo:hi]
-        elif k not in ROW_SAMPLE_KEYS:
+        elif k not in CSR_SAMPLE_KEYS:
             out[k] = v[a:b]
     if 'ov_off' in s:
         o = np.asarray(s['ov_off'], np.int64)
@@ -308,9 +341,12 @@ def take_rows(s, a, b, widths=None):
     if 't_off' in s:
         if widths is None:
             raise ValueError('take_rows: a sample dict with a tail needs its tail widths')
-        from .rows import Tail
-        t = Tail.from_arrays(s, widths).take(np.arange(a, b))
+        from .rows import Prefix, Tail
+        t = Tail.from_arrays(s, widths, full=False).take(np.arange(a, b))
         out.update(t_off=t.off, t_seg=t.seg, t_slot=t.slot, t_val=t.val)
+        if 'p_store' in s:
+            # (the rows' stores: those they reference, canonical - docs/az.md 88)
+            out.update(Prefix.from_arrays(s, None).take(np.arange(a, b)).arrays())
     return out
 
 

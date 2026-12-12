@@ -168,6 +168,9 @@ pub struct RowsFmt {
     pub tails: Vec<(u16, String, usize, usize)>,
     pub option_pointers: bool,
     pub max_row_tokens: Option<usize>,
+    /// The game's prefix segments (docs/az.md 88; empty: none): format v3, the meta's `p_segs` and the members
+    /// `p_store` .. `ps_val` after `ov_tok`.
+    pub prefix: Vec<u16>,
 }
 
 impl RowsFmt {
@@ -176,15 +179,27 @@ impl RowsFmt {
         if info.tails.is_empty() && !info.option_pointers {
             return None;
         }
-        Some(RowsFmt { tails: info.tails.iter().map(|t| (t.seg, t.name.to_string(), t.width, t.head)).collect(), option_pointers: info.option_pointers, max_row_tokens: info.max_row_tokens })
+        Some(RowsFmt { tails: info.tails.iter().map(|t| (t.seg, t.name.to_string(), t.width, t.head)).collect(), option_pointers: info.option_pointers, max_row_tokens: info.max_row_tokens, prefix: info.prefix_segs.clone() })
     }
     /// The meta keys of `shard_format(cfg, info)`, in its order.
     pub fn meta(&self) -> Vec<(&'static str, Value)> {
-        vec![
+        let mut m = vec![
             ("t_segs", Value::from(self.tails.iter().map(|(s, n, w, h)| serde_json::json!([s, n, w, h])).collect::<Vec<_>>())),
             ("option_pointers", Value::from(self.option_pointers)),
             ("max_row_tokens", self.max_row_tokens.map_or(Value::Null, Value::from)),
-        ]
+        ];
+        if !self.prefix.is_empty() {
+            m.push(("p_segs", Value::from(self.prefix.clone())));
+        }
+        m
+    }
+    /// The shard's `x_version`: 3 with prefix segments (an older reader would drop their tokens), else 2.
+    pub fn version(&self) -> u32 {
+        if self.prefix.is_empty() {
+            2
+        } else {
+            3
+        }
     }
 }
 
@@ -203,7 +218,7 @@ pub fn shard_arrays(games: &[GameSamples], f: usize, sparse: bool, v2: Option<&R
     if v2.is_some() && !sparse {
         return Err("tail tokens / pointer overrides need a sparse shard (shard_sparse 1; zero-core docs/az.md 43.1, R8)".into());
     }
-    if v2.is_none() && recs.iter().any(|r| !r.tail.seg.is_empty() || !r.ov.is_empty()) {
+    if v2.is_none() && recs.iter().any(|r| !r.tail.is_empty() || !r.ov.is_empty()) {
         return Err("samples with tail tokens / pointer overrides for a shard of format 1: they would be dropped (zero-core data.py R8)".into());
     }
     let n = recs.len();
@@ -230,7 +245,7 @@ pub fn shard_arrays(games: &[GameSamples], f: usize, sparse: bool, v2: Option<&R
             let row = ptr.partition_point(|&p| p <= k as i64) - 1;
             probs.push(format!("x: non-finite value at row {row}, column {}", idx[k]));
         }
-        extra.insert("x_version".into(), Value::from(if v2.is_some() { 2 } else { 1 }));
+        extra.insert("x_version".into(), Value::from(v2.map_or(1, |f| f.version())));
         extra.insert("x_cols".into(), Value::from(f));
         extra.insert("x_nnz".into(), Value::from(val.len()));
         let nnz = val.len();
@@ -299,10 +314,18 @@ pub fn shard_arrays(games: &[GameSamples], f: usize, sparse: bool, v2: Option<&R
         let (mut op, mut oo, mut ot) = (vec![0i64], Vec::new(), Vec::new());
         for r in &recs {
             if !fmt.tails.is_empty() {
-                ts.extend_from_slice(&r.tail.seg);
-                tl.extend_from_slice(&r.tail.slot);
-                tv.extend(r.tail.val.iter().map(|&x| f16::from_f32(x)));
-            } else if !r.tail.seg.is_empty() {
+                if r.tail.pre.is_some() && fmt.prefix.is_empty() {
+                    // (a row's prefix tokens in a shard without stores: its full row)
+                    let t = r.tail.full();
+                    ts.extend_from_slice(&t.seg);
+                    tl.extend_from_slice(&t.slot);
+                    tv.extend(t.val.iter().map(|&x| f16::from_f32(x)));
+                } else {
+                    ts.extend_from_slice(&r.tail.seg);
+                    tl.extend_from_slice(&r.tail.slot);
+                    tv.extend(r.tail.val.iter().map(|&x| f16::from_f32(x)));
+                }
+            } else if !r.tail.is_empty() {
                 return Err("samples with tail tokens for a game without tail segments".into());
             }
             tp.push(ts.len() as i64);
@@ -320,10 +343,64 @@ pub fn shard_arrays(games: &[GameSamples], f: usize, sparse: bool, v2: Option<&R
         out.push(("t_ptr", Npy::i64(&tp, vec![n + 1])));
         out.push(("t_seg", Npy::u16(&ts, vec![ts.len()])));
         out.push(("t_slot", Npy::u32(&tl, vec![tl.len()])));
-        out.push(("t_val", Npy::f16(&tv, vec![tv.len()])));
+        if fmt.prefix.is_empty() {
+            out.push(("t_val", Npy::f16(&tv, vec![tv.len()])));
+        } else {
+            // format v3 (data.py `compact_rows`, docs/az.md 88.2): the own tokens' floats sparse - t_nnz uint16 [NT]
+            // (each token's count), t_col uint16, t_val float16 (the floats whose float16 bits are not 0)
+            let width = |sg: u16| fmt.tails.iter().find(|t| t.0 == sg).map_or(0, |t| t.2);
+            let (mut nn, mut tc, mut sv) = (Vec::with_capacity(ts.len()), Vec::new(), Vec::new());
+            let mut at = 0usize;
+            for &sg in &ts {
+                let w = width(sg);
+                let before = tc.len();
+                for (c, h) in tv[at..at + w].iter().enumerate() {
+                    if h.to_bits() != 0 {
+                        tc.push(c as u16);
+                        sv.push(*h);
+                    }
+                }
+                at += w;
+                let k = tc.len() - before;
+                if k > u16::MAX as usize {
+                    return Err(format!("a tail token of {k} non-zero floats (a shard counts them in uint16)"));
+                }
+                nn.push(k as u16);
+            }
+            if at != tv.len() {
+                return Err(format!("tail floats {} for tokens of {at}", tv.len()));
+            }
+            out.push(("t_nnz", Npy::u16(&nn, vec![nn.len()])));
+            out.push(("t_col", Npy::u16(&tc, vec![tc.len()])));
+            out.push(("t_val", Npy::f16(&sv, vec![sv.len()])));
+        }
         out.push(("ov_ptr", Npy::i64(&op, vec![n + 1])));
         out.push(("ov_opt", Npy::i32(&oo, vec![oo.len()])));
         out.push(("ov_tok", Npy::i64(&ot, vec![ot.len()])));
+        if !fmt.prefix.is_empty() {
+            // format v3 (data.py `compact_prefix`, docs/az.md 88): the rows' stores, local to the shard, their values
+            // float16 (a value whose float16 is +0 dropped)
+            let k = fmt.prefix.len();
+            let p = zero_search::tail::prefix_arrays(recs.iter().map(|r| &r.tail), k, f16::from_f32, |h: &f16| h.to_bits() == 0);
+            if let Some(i) = bad(&p.val) {
+                probs.push(format!("ps_val: non-finite prefix float {i}"));
+            }
+            out.push(("p_store", Npy::i32(&p.store, vec![n])));
+            out.push(("p_len", Npy::u32(&p.len, vec![n * k])));
+            out.push(("ps_off", Npy::i64(&p.off, vec![p.off.len()])));
+            out.push(("ps_slot", Npy::u32(&p.slot, vec![p.slot.len()])));
+            let mut nnz = Vec::with_capacity(p.slot.len());
+            for w in p.nz.windows(2) {
+                let k = (w[1] - w[0]) as usize;
+                if k > u16::MAX as usize {
+                    return Err(format!("a store token of {k} non-zero floats (a shard counts them in uint16)"));
+                }
+                nnz.push(k as u16);
+            }
+            out.push(("ps_nnz", Npy::u16(&nnz, vec![nnz.len()])));
+            out.push(("ps_col", Npy::u16(&p.col, vec![p.col.len()])));
+            out.push(("ps_val", Npy::f16(&p.val, vec![p.val.len()])));
+        }
     }
     Ok((out, extra, probs))
 }

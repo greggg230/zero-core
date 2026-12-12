@@ -550,6 +550,7 @@ fn init_slot<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, n_: &m
     slot.ext_moves = 0;
     slot.steps = 0;
     slot.records.clear();
+    slot.pdedup.reset();
     slot.rq.clear();
     slot.view_wait.clear();
     slot.pending = None;
@@ -637,6 +638,7 @@ fn drop_game<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, msg: S
     slot.dev_left = 0;
     slot.dev_now = false;
     slot.records.clear();
+    slot.pdedup.reset();
     slot.rq.clear();
     slot.view_wait.clear();
     slot.drop_trees();
@@ -1170,6 +1172,7 @@ fn teacher_step<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSea
             abort_game::<G>(cfg, slot, "record", cap);
             return Ok(());
         }
+        let tail = slot.pdedup.split(p, tail);
         let mut aux = Vec::new();
         if cfg.aux {
             aux.resize(G::aux_width(), 0.0);
@@ -1623,6 +1626,7 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
             abort_game::<G>(cfg, slot, "record", cap);
             return Ok(());
         }
+        let tail = slot.pdedup.split(p, tail);
         // the decider's auxiliary targets from the true state (a label only: never in `x`)
         let mut aux = Vec::new();
         if cfg.aux {
@@ -1654,6 +1658,7 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
                     abort_game::<G>(cfg, slot, "record", cap);
                     return Ok(());
                 }
+                let tail = slot.pdedup.split(o, tail);
                 // (with auxiliary targets: the observer's, as a decider's are the decider's)
                 let mut aux = Vec::new();
                 if cfg.aux {
@@ -1851,6 +1856,7 @@ fn finish<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &mut Vec<G
     slot.dev_left = 0;
     slot.dev_now = false;
     let records = std::mem::take(&mut slot.records);
+    slot.pdedup.reset();
     let rq = std::mem::take(&mut slot.rq);
     slot.view_wait.clear();
     slot.drop_trees();
@@ -1921,6 +1927,7 @@ fn finish_episode<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &m
     let mut ch = slot.chain.take().ok_or("internal: a chained episode without its contest")?;
     let n = slot.n;
     let records = std::mem::take(&mut slot.records);
+    slot.pdedup.reset();
     let rq = std::mem::take(&mut slot.rq);
     let rs = resign.as_ref().map(|r| r.info());
     let loser = match rs.as_ref().filter(|_| resigned).map(|r| r.winner) {
@@ -2068,6 +2075,7 @@ fn spawn_branch<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, mut
     slot.ext_moves = 0;
     slot.steps = fp.steps;
     slot.records.clear();
+    slot.pdedup.reset();
     slot.rq.clear();
     slot.view_wait.clear();
     slot.pending = None;

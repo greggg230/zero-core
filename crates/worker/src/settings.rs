@@ -985,7 +985,7 @@ mod tests {
     use super::*;
 
     fn info() -> GameInfo {
-        GameInfo { name: "t", num_actions: 4, num_features: 3, min_players: 2, max_players: 2, bots: vec![], aux: vec![("belief", 4), ("deck", 4)], tails: vec![], option_pointers: false, max_row_tokens: None, head_tokens: 0 }
+        GameInfo { name: "t", num_actions: 4, num_features: 3, min_players: 2, max_players: 2, bots: vec![], aux: vec![("belief", 4), ("deck", 4)], tails: vec![], option_pointers: false, max_row_tokens: None, head_tokens: 0, prefix_segs: vec![] }
     }
 
     fn base() -> Settings {

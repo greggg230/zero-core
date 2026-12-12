@@ -559,6 +559,18 @@ def tokens_layout(layout, features, actions):
             if seg['count'] != 0:
                 raise ValueError(f'tokens layout: segment {seg["name"]}: gate only on a tail-only segment (count 0)')
             seg['gate'] = True
+        if s.get('memory'):
+            # a memory segment (docs/az.md 88): tail-only; its tokens are not the trunk's - each block's tokens read
+            # them by a cross-attention; `prefix`: a game's rows of one seat hold its tokens append-only (the shards
+            # store them once a game and seat)
+            if seg['count'] != 0 or not tail or seg.get('gate') or s.get('columns') or seg['actions'] or s.get('id_actions') is not None:
+                raise ValueError(f'tokens layout: segment {seg["name"]}: memory only on a tail-only segment (count 0, '
+                                 f'tail) without a gate, actions or pointer columns')
+            seg['memory'] = True
+            if s.get('prefix'):
+                seg['prefix'] = True
+        elif s.get('prefix'):
+            raise ValueError(f'tokens layout: segment {seg["name"]}: prefix only on a memory segment')
         if s.get('columns') is not None:
             c = int(s['columns'])
             if c < 1 or not pointers:
@@ -578,6 +590,12 @@ def tokens_layout(layout, features, actions):
             raise ValueError(f'tokens layout: bag {bag["name"]} wider than the vocabulary {vocab}')
         claim(bag['name'], bag['offset'], bag['count'] * bag['width'])
         bags.append(bag)
+    # (docs/az.md 88: the memory segments after every other segment, the prefix ones after every other memory segment
+    # - a row's tail tokens are sorted by segment, so its memory tokens end it and its prefix tokens end those)
+    kinds = [2 if s.get('prefix') else 1 if s.get('memory') else 0 for s in segs]
+    if kinds != sorted(kinds):
+        raise ValueError('tokens layout: the memory segments must follow every other segment, and the prefix ones every '
+                         'other memory segment (docs/az.md 88)')
     out = {'vocab': vocab, 'segments': segs, 'bags': bags}
     if layout.get('globals') is not None:
         # declared global blocks (optional; the key only when set, as id_actions): named runs of
@@ -620,6 +638,31 @@ def tokens_layout(layout, features, actions):
     if layout.get('draft'):
         out['draft'] = True
     return out
+
+
+# a memory's keys / values width and heads (docs/az.md 88; a network's config `memory` overrides them)
+MEMORY_DEFAULT = {'dim': 64, 'heads': 2}
+
+
+class XBlock(nn.Module):
+    """A block's read of the memory (docs/az.md 88): its tokens' queries (pre-norm) over the row's memory keys / values
+    (`TokenNet.mem_kv`'s, shared by every block; a row's first memory slot the null one: key and value 0, so a row without
+    memory tokens reads 0), the heads' outputs mapped back to the model width and added to the tokens."""
+
+    def __init__(self, d, dm, heads):
+        super().__init__()
+        self.h = heads
+        self.ln = nn.LayerNorm(d)
+        self.q = nn.Linear(d, dm)
+        # (no bias: a row without memory tokens reads the null slot's 0, and its tokens are exactly as without the read)
+        self.o = nn.Linear(dm, d, bias=False)
+
+    def forward(self, h, k, v, mask):
+        """h [B, T, d]; k, v [B, heads, M, dm / heads]; mask [B, 1, 1, M] bool (False: padding)."""
+        B, T, _ = h.shape
+        q = self.q(self.ln(h)).view(B, T, self.h, -1).transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        return h + self.o(a.transpose(1, 2).reshape(B, T, -1))
 
 
 class TBlock(nn.Module):
@@ -838,7 +881,7 @@ class TokenNet(nn.Module):
     """
 
     def __init__(self, features, actions, layout, d=128, layers=3, heads=4, ff=256, seats=MAX_SEATS, game='toy',
-                 head=128, arch='tokens', aux=None, readers=None, aux_parts=None, dup_reduce=None):
+                 head=128, arch='tokens', aux=None, readers=None, aux_parts=None, dup_reduce=None, memory=None):
         super().__init__()
         lay = tokens_layout(layout, features, actions)
         self.config = {'arch': 'tokens', 'features': features, 'actions': actions, 'layout': lay, 'd': d,
@@ -951,6 +994,28 @@ class TokenNet(nn.Module):
             # the gated segments' gates theta (g = max(theta, 0)): 1 when built, 0 when a widen adds the
             # segment (docs/az.md 43.6)
             self.gate = nn.Parameter(torch.ones(len(self.gated)))
+        # memory segments (docs/az.md 88): their tokens embedded as tail tokens, then keys and values once (`mem_kv`,
+        # shared by every block) that each block's tokens read by a cross-attention of its own (`xblocks`)
+        self.mem = [j for j in self.tails if self.segs[j].get('memory')]
+        if self.mem:
+            mc = dict(MEMORY_DEFAULT, **(memory or {}))
+            dm, hm = int(mc['dim']), int(mc['heads'])
+            if dm % hm:
+                raise ValueError(f'tokens: memory dim {dm} is not a multiple of its heads {hm}')
+            self.config['memory'] = {'dim': dm, 'heads': hm}
+            self.mem_dim, self.mem_heads = dm, hm
+            self.mem_ln = nn.LayerNorm(d)
+            self.mem_kv = nn.Linear(d, 2 * dm)
+            self.xblocks = nn.ModuleList(XBlock(d, dm, hm) for _ in range(layers))
+            ism = torch.zeros(len(self.segs), dtype=torch.bool)
+            ism[self.mem] = True
+            self.register_buffer('seg_ismem', ism, persistent=False)
+            # (`_memory_embed`: each segment's index among the memory segments, -1 for the others)
+            mk = torch.full((len(self.segs),), -1, dtype=torch.long)
+            mk[self.mem] = torch.arange(len(self.mem))
+            self.register_buffer('seg_memk', mk, persistent=False)
+        elif memory:
+            raise ValueError('tokens: `memory` settings for a layout without memory segments')
         _with_aux(self, 2 * d, head, aux, aux_parts)
         # readers (docs/az.md 36): they read the flat part of the features - the bags and the globals,
         # every feature outside the segments (what the CUDA graphs' host copy always copies) - and their
@@ -1077,6 +1142,117 @@ class TokenNet(nn.Module):
                 t = t + self.emb(self._identity(rows, s['id']))
             out = out.index_put((sel,), t)
         return out
+
+    def _memory_embed(self, mt):
+        """Memory tokens' embeddings [NM, d]: `_tail_embed`'s (the same maps and parameters, the same sums), with fewer
+        kernels: each memory segment's input map on its own tokens (the fewest products), then the position maps side by
+        side (one product, PSI wide) and the identities in one pass where the segments share an identity layout
+        (docs/az.md 88.1: a self-play batch of one or two rows pays per kernel)."""
+        seg, val = mt['seg'], mt['val']
+        NM, d, K = seg.shape[0], self.d, len(self.mem)
+        k = self.seg_memk[seg]
+        pick = k[:, None, None].expand(NM, 1, d)
+        if _capturing(val):
+            # (a graph capture: no selection - the input maps side by side, each zero past its width)
+            wt = val.shape[1]
+            W = torch.cat([F.pad(self.seg_in[j].weight, (0, wt - self.segs[j]['width'])) for j in self.mem])
+            b = torch.cat([self.seg_in[j].bias for j in self.mem])
+            x = F.linear(val, W, b).view(NM, K, d).gather(1, pick).squeeze(1)
+        else:
+            x = val.new_zeros(NM, d)
+            for kk, j in enumerate(self.mem):
+                sel = (k == kk).nonzero(as_tuple=True)[0]
+                if len(sel):
+                    x = x.index_put((sel,), self.seg_in[j](val[sel, :self.segs[j]['width']]))
+        tk = [self.tails.index(j) for j in self.mem]
+        Pw = torch.cat([self.pos_tail[t].weight for t in tk])
+        psi = self._psi(mt['slot'] - self.seg_count[seg])
+        x = x + (self.tail_base[tk][k] + F.linear(psi, Pw).view(NM, K, d).gather(1, pick).squeeze(1))
+        ids = [self.segs[j]['id'] for j in self.mem]
+        if all(i is not None and i == ids[0] for i in ids):
+            return x + self.emb(self._identity(val, ids[0]))
+        for kk, j in enumerate(self.mem):                               # (identity layouts that differ: per segment, on
+            if ids[kk] is None:                                         # its own tokens - another's floats decode to no
+                continue                                                # identity of this layout)
+            if _capturing(val):
+                i = torch.where(k == kk, self._identity(val, ids[kk]).clamp(min=0), 0)
+                x = x + (k == kk)[:, None] * self.emb(i)
+            else:
+                sel = (k == kk).nonzero(as_tuple=True)[0]
+                if len(sel):
+                    x = x.index_add(0, sel, self.emb(self._identity(val[sel], ids[kk])))
+        return x
+
+    def _split_memory(self, tail, ov):
+        """A tail's memory tokens apart (docs/az.md 88) -> (the trunk's tail, the memory tail, `ov` with its tail
+        references moved to the trunk's tail; an override naming a memory token is refused)."""
+        ism = self.seg_ismem[tail['seg']]
+        it, im = (~ism).nonzero(as_tuple=True)[0], ism.nonzero(as_tuple=True)[0]
+        tt = {k: v[it] for k, v in tail.items()}
+        mt = {k: v[im] for k, v in tail.items()}
+        if ov is not None and ov['ref'].numel() and im.numel():
+            m = ism.long()
+            before = m.cumsum(0) - m                                  # memory tokens before each tail token
+            j = ov['ref'] - self.n_tok
+            jc = j.clamp(0, ism.shape[0] - 1)
+            if not _capturing(j) and bool(((j >= 0) & ism[jc]).any()):
+                raise ValueError('TokenNet: a pointer override names a memory token (docs/az.md 88: memory tokens score '
+                                 'no option)')
+            ov = dict(ov, ref=torch.where(j >= 0, ov['ref'] - before[jc], ov['ref']))
+        return tt, mt, ov
+
+    def _memory_kv(self, mt, B, static=False):
+        """The rows' memory (docs/az.md 88): the memory tokens embedded as tail tokens, normed, mapped to keys / values
+        once -> (K, V [B, heads, M, dm / heads], mask [B, M] bool), a row's slot 0 the null one (key and value 0), its
+        tokens after it in the tail's order, padding after them."""
+        NM = int(mt['seg'].shape[0])
+        dev = mt['seg'].device
+        dm, hm = self.mem_dim, self.mem_heads
+        mrow = mt['row']
+        cnt = torch.bincount(mrow, minlength=B)
+        M = (int(cnt.max()) if NM else 0) + 1
+        mk = torch.arange(M, device=dev)[None, :] < (cnt + 1)[:, None]
+        KV = torch.zeros(B, M, 2 * dm, device=dev, dtype=self.mem_kv.weight.dtype)
+        if NM:
+            kv = self.mem_kv(self.mem_ln(self._memory_embed(mt)))
+            pos = torch.arange(NM, device=dev) - (cnt.cumsum(0) - cnt)[mrow] + 1
+            KV = KV.to(kv.dtype).index_put((mrow, pos), kv)
+        K, V = KV.view(B, M, 2, hm, dm // hm).permute(2, 0, 3, 1, 4)
+        return K, V, mk
+
+    def _memory_kv_static(self, mem, B):
+        """`_memory_kv` with shapes fixed by the inputs' (`forward_static`, the graphs): `mem` the memory tokens as a
+        tail ('seg' / 'slot' [NM] and their floats: 'val' [NM, Wt], or sparse - 'nz_tok' / 'nz_col' / 'nz_val' [NNZ],
+        each nonzero's token, column and value: `data.Window.batch`'s) and 'full' int64 [B, M] each row's tokens' indexes
+        in it (-1: padding) -> (K, V [B, heads, 1 + M, dm / heads], mask [B, 1 + M]): slot 0 the null one, then the row's
+        tokens. The same keys and values as `_memory_kv`'s (the same maps of the same embeddings; the padding masked).
+        The embedding `_tail_embed`'s eager one, but in a graph capture (its static one)."""
+        mf = mem['full']
+        if mf.dim() != 2 or mf.shape[0] != B:
+            raise ValueError(f'forward_static: memory full {tuple(mf.shape)} for {B} rows (docs/az.md 88)')
+        NM = int(mem['seg'].shape[0])
+        dm, hm = self.mem_dim, self.mem_heads
+        dev = mf.device
+        zero = torch.zeros(1, 2 * dm, device=dev, dtype=self.mem_kv.weight.dtype)
+        if 'val' not in mem:
+            # (sparse floats: the dense rows made on the device; measured: a sparse input map - per non-zero, its
+            # column's weights - trains slower on a CPU than the dense products, its backward a scatter of NNZ x d)
+            wt = max(self.segs[j]['width'] for j in self.tails)
+            val = torch.zeros(NM * wt, dtype=torch.float32, device=dev)
+            val.index_put_((mem['nz_tok'] * wt + mem['nz_col'],), mem['nz_val'].float())
+            mem = {'seg': mem['seg'], 'slot': mem['slot'], 'val': val.view(NM, wt)}
+        if NM:
+            kv = self.mem_kv(self.mem_ln(self._memory_embed(mem)))
+            src = torch.cat([kv, zero.to(kv.dtype)])
+        else:
+            src = zero
+        has = mf >= 0
+        idx = torch.cat([torch.full((B, 1), NM, dtype=torch.long, device=dev), torch.where(has, mf, NM)], 1)
+        mk = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), has], 1)
+        M1 = idx.shape[1]
+        KV = src.index_select(0, idx.reshape(-1)).view(B, M1, 2 * dm)
+        K, V = KV.view(B, M1, 2, hm, dm // hm).permute(2, 0, 3, 1, 4)
+        return K, V, mk[:, None, None, :]
 
     def _tail_embed_static(self, seg, slot, val):
         """`_tail_embed` with no data-dependent shape and few kernels (forward_static, the CUDA graphs): every
@@ -1411,7 +1587,7 @@ class TokenNet(nn.Module):
         W, b = self.ptr.weight, self.ptr.bias
         return torch.cat([F.linear(hid, W[a:e], b[a:e]) for a, e in self.ptr_parts], -1)
 
-    def _trunk_ext(self, hc, nr, fc, ic=None, w=None, explicit=False, ov=None):
+    def _trunk_ext(self, hc, nr, fc, ic=None, w=None, explicit=False, ov=None, mem=None):
         """`_trunk` of rows with tail tokens or pointer overrides (docs/az.md 43.5-43.7). `w` [Bc, Tc]: the
         tokens' weights when gated tokens are present (1 the global and ungated tokens, g a gated one's, 0
         padding): the attention's keys and the pooling weighted - SDPA with the float mask log w (-inf at
@@ -1422,10 +1598,13 @@ class TokenNet(nn.Module):
         Tc = hc.shape[1]
         keep = torch.arange(Tc, device=hc.device)[None, :] < nr[:, None]
         wsh = wsh4 = None                                             # (a shut gate's shadow, docs/az.md 43.14)
+        xb = [None] * len(self.blocks) if mem is None else list(self.xblocks)
         if w is None:
             k4 = keep[:, None, None, :]
-            for blk in self.blocks:
+            for blk, xbk in zip(self.blocks, xb):
                 hc = blk(hc, k4)
+                if xbk is not None:
+                    hc = xbk(hc, *mem)
         elif explicit:
             # (`_WeightedAttention`'s padding mask, once for every block: the padding keys as [B heads, 1, T])
             H = self.blocks[0].h
@@ -1436,12 +1615,16 @@ class TokenNet(nn.Module):
                 # a shut gate's shadow (docs/az.md 43.14): gated tokens below it back-propagated at weight `sh`
                 wsh = torch.where(keep & (w < sh), torch.full_like(w, sh), w)
                 wsh4 = wsh[:, None, None, :]
-            for blk in self.blocks:
+            for blk, xbk in zip(self.blocks, xb):
                 hc = blk.forward_weighted(hc, w4, pad3, wsh4)
+                if xbk is not None:
+                    hc = xbk(hc, *mem)
         else:
             m4 = torch.log(w)[:, None, None, :]
-            for blk in self.blocks:
+            for blk, xbk in zip(self.blocks, xb):
                 hc = blk(hc, m4)
+                if xbk is not None:
+                    hc = xbk(hc, *mem)
         hc = self.ln(hc) * keep[..., None]
         if w is None:
             zm = hc.sum(1) / nr[:, None].to(hc.dtype)
@@ -1525,10 +1708,16 @@ class TokenNet(nn.Module):
         B, dev = x.shape[0], x.device
         if NT:
             self._check_tail(tail, B, eager=True)
+        mkv = None
+        if self.mem and NT:
+            # (docs/az.md 88: the memory tokens apart - their keys / values per row, padded -, the trunk's tail without them)
+            tail, mtail, ov = self._split_memory(tail, ov)
+            NT = int(tail['seg'].shape[0])
+            mkv = self._memory_kv(mtail, B, static=False)
         rraw = ent = None
         if self.readers is not None:
             rraw, ent = _read(self, x)
-        h, n, full, idt, cpos, tpos = self._pack(x, ident=bool(self.n_id), entry=ent, tail=tail)
+        h, n, full, idt, cpos, tpos = self._pack(x, ident=bool(self.n_id), entry=ent, tail=tail if NT else None)
         T, D = h.shape[1], h.shape[2]
         tw = tg = None
         explicit = False
@@ -1552,7 +1741,11 @@ class TokenNet(nn.Module):
             r = rows[c0:c0 + self.chunk]
             nr = n[r]
             Tc = int(nr.max())
-            ext = {'w': None, 'explicit': explicit, 'ov': None}
+            ext = {'w': None, 'explicit': explicit, 'ov': None, 'mem': None}
+            if mkv is not None:
+                K, V, mk = mkv
+                Mc = int(mk[r].sum(1).max())
+                ext['mem'] = (K[r, :, :Mc], V[r, :, :Mc], mk[r, :Mc][:, None, None, :])
             if tg is not None and bool(tg[r, :Tc].any()):
                 ext['w'] = tw[r, :Tc]
             if ovx is not None:
@@ -1617,7 +1810,7 @@ class TokenNet(nn.Module):
                 out[j] = (i[:, a:b], e[:, a:b])
         return out
 
-    def forward_static(self, x, n_players, full, ntok, aux=False, tail=None, ov=None):
+    def forward_static(self, x, n_players, full, ntok, aux=False, tail=None, ov=None, mem=None):
         """`forward` with shapes fixed by the inputs' (no host sync, no data-dependent shape: a CUDA
         graph can capture it): every slot is embedded, present or not, and each row's tokens are
         gathered by `full` [B, T] (its present tokens' positions in the full token axis, in layout
@@ -1629,15 +1822,25 @@ class TokenNet(nn.Module):
         head tokens); padded tail entries (row 0, the first tail segment, slot its count, floats 0) and
         padded overrides (action `actions`, ref -1) are allowed; outside a graph capture the inputs are
         checked (one host sync) and, training with a present gate at 0, the explicit attention decided
-        (another). With no tail token and no override: the forward of before, line for line."""
+        (another). With no tail token and no override: the forward of before, line for line.
+        A network with memory segments (docs/az.md 88): `tail` holds the trunk's tail tokens only and `mem` the memory
+        (`_memory_kv_static`'s: its tokens and each row's 'full'; `rows.Tail.split_memory` splits a tail)."""
         x = x[:, :self.features]
         B = x.shape[0]
+        if tail is None and mem is not None and len(self.mem) == len(self.tails):
+            tail = {'row': ntok.new_zeros(0), 'seg': ntok.new_zeros(0), 'slot': ntok.new_zeros(0),
+                    'val': x.new_zeros(0, max(self.segs[j]['width'] for j in self.tails))}  # (every tail segment memory)
         NT, NO = self._tail_args(tail, ov)
+        mkv = None
+        if mem is not None:
+            if not self.mem:
+                raise ValueError('forward_static: `mem` for a network without memory segments (docs/az.md 88)')
+            mkv = self._memory_kv_static(mem, B)
         # (tails / overrides: their checks and the explicit attention's decision first, one host sync before this
         # forward queues its work - the device then waits only for what came before it: docs/az.md 43.9)
         side = self._side_stream(x) if NT or NO else None
         if side is not None:
-            return self._static_side(x, n_players, full, ntok, aux, tail, ov, NT, NO, side)
+            return self._static_side(x, n_players, full, ntok, aux, tail, ov, NT, NO, side, mkv)
         prep = self._static_prep(B, full, ntok, tail, ov, NT, NO) if NT or NO else None
         rraw = ent = None
         if self.readers is not None:
@@ -1663,10 +1866,11 @@ class TokenNet(nn.Module):
             toks.append(t)
             start += k
         if NT or NO:
-            return self._static_ext(x, n_players, full, ntok, aux, tail, NT, toks, ids, rraw, prep)
+            return self._static_ext(x, n_players, full, ntok, aux, tail, NT, toks, ids, rraw, prep, mkv)
         h = torch.cat(toks, 1).gather(1, full[..., None].expand(-1, -1, self.d))
         idt = torch.cat(ids, 1).gather(1, full) if ids is not None else None
-        z, pol = self._trunk(h, ntok, full, idt)
+        ext = None if mkv is None else {'w': None, 'explicit': False, 'ov': None, 'mem': mkv}
+        z, pol = self._trunk(h, ntok, full, idt, ext)
         return self._heads(z, pol, n_players, aux, None, rraw)
 
     def _seg_major(self, dev):
@@ -1698,7 +1902,7 @@ class TokenNet(nn.Module):
             cache = self._side = (x.device, new_stream(x.device))
         return cache[1]
 
-    def _static_side(self, x, n_players, full, ntok, aux, tail, ov, NT, NO, side):
+    def _static_side(self, x, n_players, full, ntok, aux, tail, ov, NT, NO, side, mkv=None):
         """`forward_static` of a batch with tail tokens or overrides in inference on CUDA (the graphs; docs/az.md 43.11):
         the work beside the head slots' input maps - the inputs' checks and maps (`_static_prep`), the tail's embedding,
         the global token, the slots' identities: many small kernels, each of which would hold the device alone - on a
@@ -1736,7 +1940,7 @@ class TokenNet(nn.Module):
             if ids is not None:
                 ids.append(i)
             toks.append(t)
-        return self._static_ext(x, n_players, full, ntok, aux, tail, NT, toks, ids, rraw, prep)
+        return self._static_ext(x, n_players, full, ntok, aux, tail, NT, toks, ids, rraw, prep, mkv)
 
     def _static_prep(self, B, full, ntok, tail, ov, NT, NO):
         """`forward_static`'s inputs of a batch with tail tokens or overrides, before anything else (docs/az.md 43.5):
@@ -1758,6 +1962,9 @@ class TokenNet(nn.Module):
             tj = (full - n_tok).clamp(0, NT - 1)
             segc = tail['seg'].clamp(0, len(self.segs) - 1)
             tailc = dict(tail, seg=segc)
+            if self.mem:
+                # (docs/az.md 88: the trunk's tail only - the memory is `mem`)
+                flags['mem'] = self.seg_ismem[segc].any()
         elif not _capturing(full) and bool((keep & ((full < 0) | tl)).any()):
             raise ValueError(f'forward_static: a token position of `full` outside [0, {n_tok}) and no tail tokens')
         w, explicit = None, False
@@ -1810,13 +2017,16 @@ class TokenNet(nn.Module):
             ev.synchronize()
         got = dict(zip(names, host.tolist()))
         tail, ov, B, full, keep, inv_h, inv_t = prep['check']
+        if got.get('mem'):
+            raise ValueError('forward_static: memory tokens in `tail` (docs/az.md 88: they go in `mem`, '
+                             '`rows.Tail.split_memory`)')
         if got.get('tail'):
             self._check_tail(tail, B, eager=False, full=full, keep=keep)          # (raises, with the details)
         if got.get('ov'):
             self._ov_index(ov, full, keep, tail, inv_h, inv_t)
         return bool(got.get('explicit'))
 
-    def _static_ext(self, x, n_players, full, ntok, aux, tail, NT, toks, ids, rraw, prep):
+    def _static_ext(self, x, n_players, full, ntok, aux, tail, NT, toks, ids, rraw, prep, mkv=None):
         """`forward_static` of a batch with tail tokens or overrides (docs/az.md 43.5; `_static_prep`'s inputs): the
         tokens gathered from cat(the head slots [B * n_tok, d], the tail tokens [NT, d]) by b * n_tok + p (a head
         position) or B * n_tok + j (tail token j); the weighted trunk whenever the network has gated segments
@@ -1846,7 +2056,7 @@ class TokenNet(nn.Module):
             if NT:
                 idt = torch.where(tl, torch.full_like(idt, self.vocab), idt)
         explicit = self._static_flags(prep)
-        z, pol = self._trunk(h, ntok, full, idt, {'w': prep['w'], 'explicit': explicit, 'ov': prep['ovx']})
+        z, pol = self._trunk(h, ntok, full, idt, {'w': prep['w'], 'explicit': explicit, 'ov': prep['ovx'], 'mem': mkv})
         return self._heads(z, pol, n_players, aux, None, rraw)
 
     def n_params(self):
@@ -2449,7 +2659,9 @@ def _gate_new_segments(ol, lay, cfg, ungated=False):
     layout that gates one of them anyway is refused as contradictory)."""
     n_old, segs = len(ol['segments']), []
     for j, s in enumerate(lay['segments']):
-        if j >= n_old:
+        if j >= n_old and s.get('memory'):
+            pass                                     # (a memory segment: its reads start at 0 instead, `_widen_tokens`)
+        elif j >= n_old:
             if ungated and s.get('gate'):
                 raise ValueError(f'widen: ungated, but the layout gates the new segment {s["name"]}')
             if not ungated and not s.get('gate'):
@@ -2550,6 +2762,10 @@ def _widen_tokens(old, cfg, lay, ungated=False):
             if names[j] in ogl:
                 g[k] = old_st['gate'][ogl.index(names[j])]
         st['gate'] = g
+    # memory reads a widen adds (docs/az.md 88): each block's output map 0, so they add exactly 0 to its tokens
+    for k in st:
+        if k.startswith('xblocks.') and k.endswith('.o.weight') and k not in old_st:
+            st[k] = torch.zeros_like(st[k])
     new.load_state_dict(st)
     return new.eval()
 

@@ -641,15 +641,7 @@ def gated_rows(model, W):
     gated = list(getattr(model, 'gated', None) or [])
     if not gated or getattr(W, 'tail', None) is None:
         return []
-    tail = W.tail
-    row = np.repeat(np.arange(tail.N), tail.counts())
-    seg = tail.seg.astype(np.int64)
-    out = []
-    for j in gated:
-        has = np.zeros(tail.N, bool)
-        has[row[seg == j]] = True
-        out.append(has)
-    return out
+    return [W.tail.rows_with_seg(j) for j in gated]       # (a Tail's or a PTail's: its stores, docs/az.md 88)
 
 
 def stuck_gates(gates, steps):

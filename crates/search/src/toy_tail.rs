@@ -36,6 +36,13 @@
 //! MTG Zero's layout v7 and indices past its highest, so new tail segments are proven to need no worker or exporter
 //! change (docs/az.md 46.7). Each item at position `pos` also gives a token of segment `2 + (value + pos) mod
 //! WIDE_EXTRA`, slot `pos`: present, value / 9, marked, pos / 8. Rows of at most 96 tokens; all else toy_tail's.
+//!
+//! `toy_tail_hist` (`TailHistGame`, layout `package.TOY_TAIL_HIST_TOKENS`; docs/az.md 88): toy_tail with a history -
+//! two prefix segments after `marks` (`PREFIX_SEGS`): `moves` (index 2, width 4) a token per move of the game (slot =
+//! its number): present, the action / 16, by the viewer, 0; `markh` (index 3, width 3) a token per `MARK` (slot =
+//! its number): present, by the viewer, its item taken since. A seat's rows hold its earlier rows' history tokens
+//! plus new ones, except when a marked item is taken (its `markh` token changes: the rows diverge). Rows of at most
+//! 160 tokens; all else toy_tail's.
 use crate::game::{Next, SearchGame, MAX_SEATS};
 use crate::rng::Rng;
 use crate::tail::{pack_tok, TailBuf, TailSeg};
@@ -66,6 +73,16 @@ pub const W_X: usize = 4;
 const fn xseg(seg: u16, name: &'static str) -> TailSeg {
     TailSeg { seg, name, width: W_X, head: 0 }
 }
+/// `toy_tail_hist`'s tail segments (module docs): toy_tail's, then the prefix segments `moves` and `markh`.
+pub const HIST: usize = 1;
+pub const SEG_MOVES: u16 = 2;
+pub const SEG_MARKH: u16 = 3;
+pub static HIST_TAILS: [TailSeg; 4] = [
+    TailSeg { seg: SEG_ITEMS, name: "items", width: W_ITEM, head: HEAD },
+    TailSeg { seg: SEG_MARKS, name: "marks", width: W_MARK, head: 0 },
+    TailSeg { seg: SEG_MOVES, name: "moves", width: 4, head: 0 },
+    TailSeg { seg: SEG_MARKH, name: "markh", width: 3, head: 0 },
+];
 pub static WIDE_TAILS: [TailSeg; 2 + WIDE_EXTRA] = [
     TailSeg { seg: SEG_ITEMS, name: "items", width: W_ITEM, head: HEAD },
     TailSeg { seg: SEG_MARKS, name: "marks", width: W_MARK, head: 0 },
@@ -106,12 +123,15 @@ struct Item {
     value: u8,
     /// The marking player + 1 (0: unmarked).
     mark: u8,
+    /// `toy_tail_hist`: its `MARK`'s number + 1 (0: unmarked or another variant).
+    mev: u16,
 }
 
 /// The game with `X` extra tail-only segments: `TailGame` (0, `toy_tail`) or `TailWideGame` (`WIDE_EXTRA`,
 /// `toy_tail_wide`); no other X.
 pub type TailGame = TailGameOf<0>;
 pub type TailWideGame = TailGameOf<WIDE_EXTRA>;
+pub type TailHistGame = TailGameOf<HIST>;
 
 #[derive(Clone, Debug)]
 pub struct TailGameOf<const X: usize> {
@@ -128,6 +148,11 @@ pub struct TailGameOf<const X: usize> {
     forced: Vec<u64>,
     /// A chained contest (`episodes` > 1): its spec, the games played before this one and their points per seat.
     contest: Option<Box<Contest>>,
+    /// `toy_tail_hist` (else empty): the game's moves (action, mover) and `MARK`s (marker, its item taken since).
+    hist: Vec<(u16, u8)>,
+    markh: Vec<(u8, bool)>,
+    /// The move being applied (`toy_tail_hist`'s `hist`).
+    last: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +173,9 @@ impl<const X: usize> TailGameOf<X> {
         1 + self.rng.below(9) as u8
     }
     fn end_turn(&mut self, add: bool) {
+        if X == HIST {
+            self.hist.push((self.last, self.cur));
+        }
         self.moves += 1;
         self.adds = [add, self.adds[0]];
         self.page = 0;
@@ -176,14 +204,15 @@ impl<const X: usize> TailGameOf<X> {
 
 impl<const X: usize> SearchGame for TailGameOf<X> {
     type Spec = TailSpec;
-    const NAME: &'static str = if X == 0 { "toy_tail" } else { "toy_tail_wide" };
+    const NAME: &'static str = if X == 0 { "toy_tail" } else if X == HIST { "toy_tail_hist" } else { "toy_tail_wide" };
     const NUM_ACTIONS: usize = NUM_ACTIONS;
     const NUM_FEATURES: usize = NUM_FEATURES;
     const MIN_PLAYERS: usize = 2;
     const MAX_PLAYERS: usize = 2;
-    const TAILS: &'static [TailSeg] = if X == 0 { &TAILS } else { &WIDE_TAILS };
+    const TAILS: &'static [TailSeg] = if X == 0 { &TAILS } else if X == HIST { &HIST_TAILS } else { &WIDE_TAILS };
+    const PREFIX_SEGS: &'static [u16] = if X == HIST { &[SEG_MOVES, SEG_MARKH] } else { &[] };
     const OPTION_POINTERS: bool = true;
-    const MAX_ROW_TOKENS: usize = if X == 0 { 64 } else { 96 };
+    const MAX_ROW_TOKENS: usize = if X == 0 { 64 } else if X == HIST { 160 } else { 96 };
     const HEAD_TOKENS: usize = 1 + HEAD;
 
     fn parse_spec(json: &str) -> Result<TailSpec, String> {
@@ -207,10 +236,10 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
             return Err(format!("toy_tail: {players} players (2 only)"));
         }
         let mut rng = Rng::new(seed);
-        let items = (0..spec.items0).map(|_| Item { value: 1 + rng.below(9) as u8, mark: 0 }).collect();
+        let items = (0..spec.items0).map(|_| Item { value: 1 + rng.below(9) as u8, mark: 0, mev: 0 }).collect();
         let contest = (spec.episodes > 1).then(|| Box::new(Contest { spec: spec.clone(), played: 0, points: [0.0; 2] }));
-        const { assert!(X == 0 || X == WIDE_EXTRA, "toy_tail: X is 0 or WIDE_EXTRA") };
-        Ok(Self { items, scores: [0; 2], moves: 0, max_moves: spec.max_moves, cur: 0, page: 0, adds: [false; 2], over: false, rng, forced: Vec::new(), contest })
+        const { assert!(X == 0 || X == WIDE_EXTRA || X == HIST, "toy_tail: X is 0, HIST or WIDE_EXTRA") };
+        Ok(Self { items, scores: [0; 2], moves: 0, max_moves: spec.max_moves, cur: 0, page: 0, adds: [false; 2], over: false, rng, forced: Vec::new(), contest, hist: Vec::new(), markh: Vec::new(), last: 0 })
     }
 
     fn num_players(&self) -> usize {
@@ -252,19 +281,23 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
         if self.over || !legal.contains(&a) {
             return Err(format!("toy_tail: action {a} is not legal (legal {legal:?})"));
         }
+        self.last = a;
         match a {
             A_PASS => self.end_turn(false),
             1..=3 => {
                 for _ in 0..a {
                     let v = self.value();
                     chance.push(CHANCE | v as u64);
-                    self.items.push(Item { value: v, mark: 0 });
+                    self.items.push(Item { value: v, mark: 0, mev: 0 });
                 }
                 self.end_turn(true);
             }
             4..=10 => {
                 let pos = self.page as usize * PAGE + (a - A_TAKE0) as usize;
                 let it = self.items.remove(pos);
+                if it.mev > 0 {
+                    self.markh[it.mev as usize - 1].1 = true;
+                }
                 self.scores[self.cur as usize] += it.value as i32 + if it.mark > 0 { 2 } else { 0 };
                 self.end_turn(false);
             }
@@ -272,6 +305,10 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
             A_MARK => {
                 let c = self.cur + 1;
                 self.items.last_mut().unwrap().mark = c;
+                if X == HIST {
+                    self.markh.push((self.cur, false));
+                    self.items.last_mut().unwrap().mev = self.markh.len() as u16;
+                }
                 self.end_turn(false);
             }
             _ => unreachable!(),
@@ -340,7 +377,21 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
                 t[2] = (it.mark == viewer as u8 + 1) as u8 as f32;
             }
         }
-        if X > 0 {
+        if X == HIST {
+            // (toy_tail_hist: the history, module docs)
+            for (k, &(a, by)) in self.hist.iter().enumerate() {
+                let t = tail.token(SEG_MOVES, k as u32);
+                t[0] = 1.0;
+                t[1] = a as f32 / 16.0;
+                t[2] = (by as usize == viewer) as u8 as f32;
+            }
+            for (k, &(by, taken)) in self.markh.iter().enumerate() {
+                let t = tail.token(SEG_MARKH, k as u32);
+                t[0] = 1.0;
+                t[1] = (by as usize == viewer) as u8 as f32;
+                t[2] = taken as u8 as f32;
+            }
+        } else if X > 0 {
             // (toy_tail_wide: each item's token in one of the extra segments, module docs)
             for (pos, it) in self.items.iter().enumerate() {
                 let t = tail.token(2 + ((it.value as usize + pos) % X) as u16, pos as u32);
@@ -411,9 +462,9 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
         }
         let mut rng = Rng::new(self.rng.clone().next_u64() ^ 0x6570_6973_6f64_6500 ^ c.played as u64);
         let n = c.spec.items0 + c.played as usize * c.spec.items_step;
-        let items = (0..n).map(|_| Item { value: 1 + rng.below(9) as u8, mark: 0 }).collect();
+        let items = (0..n).map(|_| Item { value: 1 + rng.below(9) as u8, mark: 0, mev: 0 }).collect();
         let cur = (c.played % 2) as u8;
-        Ok(Next::Continue(Self { items, scores: [0; 2], moves: 0, max_moves: c.spec.max_moves, cur, page: 0, adds: [false; 2], over: false, rng, forced: Vec::new(), contest: Some(c) }))
+        Ok(Next::Continue(Self { items, scores: [0; 2], moves: 0, max_moves: c.spec.max_moves, cur, page: 0, adds: [false; 2], over: false, rng, forced: Vec::new(), contest: Some(c), hist: Vec::new(), markh: Vec::new(), last: 0 }))
     }
 }
 

@@ -546,13 +546,22 @@ TOY_TAIL_WIDE_TOKENS = dict(TOY_TAIL_TOKENS, name="toy_tail_wide", max_row_token
                             segments=TOY_TAIL_TOKENS['segments'] + [
                                 {"name": f"x{j:02d}", "offset": None, "count": 0, "width": 4, "present": 0, "id": None,
                                  "actions": [], "tail": True, "gate": True} for j in range(2, 22)])
+# `toy_tail_hist` (crates/search/src/toy_tail.rs; docs/az.md 88): toy_tail with a history - the prefix memory segments
+# `moves` (index 2, width 4: present, action / 16, by the viewer, 0) and `markh` (index 3, width 3: present, by the
+# viewer, its item taken since); rows of at most 160 tokens
+TOY_TAIL_HIST_TOKENS = dict(TOY_TAIL_TOKENS, name="toy_tail_hist", max_row_tokens=160,
+                            segments=TOY_TAIL_TOKENS['segments'] + [
+                                {"name": n, "offset": None, "count": 0, "width": w, "present": 0, "id": None,
+                                 "actions": [], "tail": True, "memory": True, "prefix": True}
+                                for n, w in (("moves", 4), ("markh", 3))])
 
 # the core's own package: the toy games, zero._engine (crates/toy_py, tools/build_py.sh)
 CORE = GamePackage('zero', 'Zero Core', CORE_ROOT, engine='zero._engine', run_module='zero.run', game='toy',
                     dashboard_port=None, hub_id=None, env_prefix='ZERO',
-                    tokens={'toy': TOY_TOKENS, 'toy_tail': TOY_TAIL_TOKENS, 'toy_tail_wide': TOY_TAIL_WIDE_TOKENS},
+                    tokens={'toy': TOY_TOKENS, 'toy_tail': TOY_TAIL_TOKENS, 'toy_tail_wide': TOY_TAIL_WIDE_TOKENS,
+                            'toy_tail_hist': TOY_TAIL_HIST_TOKENS},
                     aux={'toy': TOY_AUX, 'toy_match': TOY_AUX}, readers={'toy': TOY_READERS},
-                    id_games={'toy': 1, 'toy_tail': 1, 'toy_tail_wide': 1, 'toy_match': 1})
+                    id_games={'toy': 1, 'toy_tail': 1, 'toy_tail_wide': 1, 'toy_tail_hist': 1, 'toy_match': 1})
 # (toy_match, the core's chained-episodes game, docs/az.md 42: the toy's features first, so the toy's target too)
 
 
@@ -571,6 +580,11 @@ def rows_problems(layout, info):
     out = []
     if lay_tails != game_tails:
         out.append(f'tail segments: the layout {lay_tails}, the game {game_tails}')
+    # (docs/az.md 88: the layout's prefix segments are the game's `prefix_segs`; a build of before has none)
+    lpre = [i for i, s in enumerate(segs) if s.get('prefix')]
+    gpre = [int(x) for x in info.get('prefix_segs') or []]
+    if lpre != gpre:
+        out.append(f'prefix segments: the layout {lpre}, the game {gpre}')
     lp, gp = bool((layout or {}).get('option_pointers')), bool(info.get('option_pointers'))
     if lp != gp:
         out.append(f'option_pointers: the layout {lp}, the game {gp}')

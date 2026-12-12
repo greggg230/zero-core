@@ -10806,3 +10806,115 @@ native worker plays the hook's farm spec with `--asset` files while the Python s
 the records replay with the farm spec after registering the assets (gate 3); mtg-zero's tools/farm_compat.py runs both
 on an EoE deck-choice-by-evaluator preset in every gate (ENGINE.md 279).
 **Measured**: see mtg-zero ENGINE.md 279.
+
+## 88. Memory segments: tail tokens the blocks read by cross-attention, and prefix stores (layout keys `memory`, `prefix`; mtg-zero's game history, 2026-12-12)
+
+**Why.** mtg-zero puts a game's whole history in every row (its ENGINE.md 285): ~240 tokens a row in EoE sealed, up to
+~1,100 in constructed, uncapped. As tail tokens (43.5) they join the trunk: every block's self-attention and MLP runs
+on them at every decision, and the driver's samples, the shards and the window store each game's history again in
+every row (O(n^2) a game). Measured there: self-play x0.29, shards x142, training x0.02. A **memory segment** keeps every
+entry as an input but makes it cheap: its tokens are embedded once and read, not carried.
+
+### 88.1 The network (`net.TokenNet`)
+
+* Layout keys (`tokens_layout`): `"memory": true` on a tail-only segment (count 0, `tail`, no gate, no actions, no
+  pointer columns, no id_actions); `"prefix": true` on a memory segment (88.3). Memory segments come after every other
+  segment and prefix ones after every other memory segment (refused otherwise): a row's tail is sorted by (seg, slot),
+  so its memory tokens end it and its prefix tokens end those.
+* A memory token is embedded as any tail token (`_tail_embed`: its segment's input map, its tail position, its
+  identity), then `mem_ln` and `mem_kv` (Linear d -> 2 dm): keys and values shared by every block. Per row, slot 0 is
+  a **null slot** (key and value 0, always visible), then the row's memory tokens.
+* After each block b, `xblocks[b]` (`XBlock`): a pre-LN query (Linear d -> dm), attention over the row's memory with
+  `mem_heads` heads, an output map (Linear dm -> d, **no bias**) added to the tokens. Defaults `MEMORY_DEFAULT` dm 64,
+  2 heads (a network config's `memory` overrides). Shapes: K, V [B, heads, 1 + M, dm / heads], M the row's most memory
+  tokens; a query [B, T, dm].
+* Memory tokens are not trunk tokens: not in the pooling, not in `n`/`ntok`, score no option (an override naming one is
+  refused), never gated.
+* **Widen**: a widen that adds memory segments zeroes the new `xblocks.*.o.weight` (`_widen_tokens`): each read adds
+  exactly 0, so the widened network computes what the old one did (mtg-zero: max difference 0.0 on 174 EoE rows with
+  ~400 memory tokens). The other new weights are initialised as usual.
+* `forward` (eager) splits a tail's memory tokens off itself (`_split_memory`, `_memory_kv`). `forward_static` takes
+  them apart: `tail` the trunk's tail only and `mem` = {'seg', 'slot', 'val' [NM, Wt] or sparse 'nz_tok' / 'nz_col' /
+  'nz_val', 'full' [B, M] each row's tokens' indexes, -1 padding} (`_memory_kv_static`; a tail with memory tokens is
+  refused). `rows.Tail.split_memory` / `memory_torch` make them. With every tail segment memory, `tail` may be omitted.
+* Why cross-attention and not a recurrent summary: every block can address every entry by content, as a token reads
+  the state's tokens; a fixed-size state would have to compress them. A token pays one dm-wide read per block, over
+  memory embedded once per row.
+
+### 88.2 The ONNX graphs (zero-onnx/2, 46)
+
+The inputs are unchanged: the worker sends memory tokens in the tail CSR like any tail token. In the graph:
+
+* `ZeroOnnx2`, `ZeroOnnx2Fast`: the memory tokens leave the trunk's tail by one scatter of unique places (trunk tokens
+  first, then the memory's; the trunk's offsets by a cumsum; no NonZero, whose count as a size broke ORT 1.24.4's CUDA
+  allocation planner);
+  each row's memory tokens are scattered to places 1.. of a [B, 1 + M] memory (M from the data); the read after each
+  block is MatMul / Softmax (the fused attention options fuse only the self-attention).
+* The default graph (`ZeroOnnx2`) embeds each memory segment's tokens with its own input map over its own width
+  (`_tail_embed_own`: one NonZero a segment, the results scattered back in tail order) instead of every tail segment's
+  map on every token, and every memory graph pads `t_val` with Wt zeros and clamps each token's offset once, not every
+  index: on EoE rows (~280 memory tokens a row, ORT CPU, 4 threads) a batch of 32 went 111 -> 52 ms, a batch of 1
+  6.2 -> 5.1 ms, answers identical (max |diff| 0.0). The fast graph keeps the full product (it avoids NonZero).
+* `ZeroOnnx2FastFixed`, `ZeroOnnx2Static` (fixed shapes; memory networks only): T counts the head and the trunk's tail
+  tokens, not the memory's. An input more, `mem_cap` [M] (dim `MEM`: a row's memory tokens at most, >= 1, rounded up to
+  `t_align`; M + 1 memory places a row, place 0 the null slot; a row with more is refused, that row only), and for the
+  fixed graph `tk_cap` [NK] (dim `NK`: the batch's trunk tail tokens at most, compacted by one scatter, no NonZero; more
+  refuses the batch). The metadata's `inputs` lists them. So neither the per-token layers nor the attention run on
+  memory. The worker: `StaticTokens::t_for` leaves memory out of T, `mem_caps()`; `check_graph` requires the inputs
+  when the metadata has `memory`; the CUDA-graph buckets (`cudagraph.rs` `Caps`) carry `mem` (in 32s, `MEM_SLACK` 64)
+  and `nk`, `Tails` pads with memory segments, `fit_memory` sizes a bucket; memory and other buckets never mix.
+* **GPU** (CUDA pack, ORT 1.24.4, `zw_probe`'s self-test against torch, a toy memory network with large slots): the
+  default graph, the fixed graph with CUDA graphs (fp32 5e-7, fp16 2e-3) and the static graph (fp32, fp16) pass. **A
+  gap:** the fast graph (`fast`, `fast-matmul`, fp16 too) of a memory network fails on CUDA and on DirectML (a buffer
+  shape mismatch in the first non-zero Gathers whenever T depends on the memory flags; bisected: also with no
+  compaction, no read, a fixed M); the CPU runs it. So a memory network's CUDA variant is `fixed` / `fixed-fp16`, and
+  the DirectML `matmul` variants cannot serve one yet.
+* **float16, all fast / fixed graphs (a fix, not memory's):** `to_float16` turned psi's `hi * 65536` to float16, which
+  overflows (and the converter clipped the constant to 10000): position embeddings of slot offsets >= 2^16 were inf or
+  wrong in every fp16 fast / fixed graph. `_fp32_logs` keeps that log2 chain in float32. fp32 exports are byte-identical;
+  fp16 fast / fixed exports change (deliberately) for every network.
+* `refused` refuses what torch refuses (an override naming a memory token). Metadata `memory` = {"segments", "dim",
+  "heads"} only for a network with memory; exports of other networks are byte-identical to before.
+* Tests: tests/test_onnx_memory.py (every variant against torch on a toy layout with a memory and a prefix memory
+  segment, random read maps; rows with and without memory; an override on a memory token refused; the fixed / static
+  capacities; fp16 keeping psi's offsets in float32). Non-memory fp32 exports byte-identical to before (default, fast,
+  matmul, fixed, static; toy and gated networks).
+
+### 88.3 Prefix segments: each seat's history stored once a game
+
+A prefix segment's tokens in a seat's rows only grow at their ends (the game writes each token from its entry alone).
+The game declares them (`SearchGame::PREFIX_SEGS`, default empty; checked at compile time to be its last segments,
+ascending; `GameInfo.prefix_segs`).
+
+* **The driver** (`tail::PrefixDedup`, one per slot, one append-only store per seat): as a row is recorded
+  (`record_over`, and in `record.rs`'s replay), its prefix tokens are compared with the seat's store; when they extend
+  it, the row keeps (store, how many tokens of each prefix segment) and the store grows by the new tokens; when they do
+  not (an earlier token changed: mtg-zero's simultaneous hidden moves sort again), a new store starts. So a game's RAM
+  holds each prefix token about once.
+* **Samples** (driver, remote, shards): `t_*` hold each row's own tokens (non-prefix); `p_segs` u16 [K] (shards: the
+  meta), `p_store` i32 [N] (-1 none), `p_len` u32 [N * K], `ps_off` i64 [S * K + 1], `ps_slot` u32, `ps_nz` i64
+  [NS + 1], `ps_col` u16, `ps_val` (f32 in samples, f16 in shards; a value is kept when its bits are nonzero, after the
+  f16 cast in shards). Row r's tail = its own tokens, then for each k the first `p_len[r, k]` tokens of its store's
+  segment-k list, densified: bit for bit the row the game wrote (tested in crates/search driver/tests/prefix.rs, the
+  worker's job_tail.rs, tests/test_prefix_rows.py). Stores are numbered by first use; `protocol.concat_samples`
+  re-indexes them.
+* **Shards**: a game with prefix segments writes `x_version` 3; others write v2 byte for byte as before. In v3 the
+  rows' own tokens are sparse as well (`t_nnz` u16 [NT] each token's count of kept floats, `t_col` u16, `t_val` f16:
+  the floats whose f16 bits are not 0) and the stores' counts are `ps_nnz` u16 [NS]; the members, in order: `t_ptr`,
+  `t_seg`, `t_slot`, `t_nnz`, `t_col`, `t_val`, `ov_ptr`, `ov_opt`, `ov_tok`, `p_store`, `p_len`, `ps_off`, `ps_slot`,
+  `ps_nnz`, `ps_col`, `ps_val`. A reader from before refuses v3 (never drops the prefix tokens silently).
+* **The window** keeps the stores (sparse); `Window.batch(tokens=...)` gives `mem` sparse (`nz_*`) for a layout whose
+  prefix segments are memory ones, without building dense memory on the host; the trunk's tail and the overrides as
+  before (overrides resolved against the trunk's tail).
+* Changed alongside: finite.py (`ps_val`), heldout.py, run.py `gated_rows`, package.py (`rows_problems` checks the
+  layout's prefix segments against the game's), farm_pool.py `keep_rows`. The Python PyDriver makes no stores.
+
+### 88.4 Off by default
+
+A layout without `memory` / `prefix` keys builds the same network, exports the same graphs, writes the same v2 shards:
+nothing changes for any game but one that declares them (mtg-zero's `mtg` layout v9 and `mtg_eoe` EoE layout 7).
+
+### 88.5 Measured
+
+See mtg-zero ENGINE.md 286 (the targets table: self-play, shards, training, against the same network without history
+and the first history layout).

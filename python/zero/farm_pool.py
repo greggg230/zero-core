@@ -333,8 +333,8 @@ def keep_rows(s, rows, widths=None):
     games.tail_widths' form, needed with a tail) - protocol.take_rows for any set of rows."""
     import numpy as np
     from .data import SparseRows, _ranges
-    from .protocol import ROW_SAMPLE_KEYS
-    from .rows import Overrides, Tail
+    from .protocol import CSR_SAMPLE_KEYS
+    from .rows import Overrides, Prefix, Tail
     rows = np.asarray(rows, np.int64)
     off = np.asarray(s['opt_off'], np.int64)
     lo, n = off[rows], off[rows + 1] - off[rows]
@@ -347,7 +347,7 @@ def keep_rows(s, rows, widths=None):
             out[k] = v[pos]
         elif isinstance(v, SparseRows):
             out[k] = v.take(rows)
-        elif k not in ROW_SAMPLE_KEYS:
+        elif k not in CSR_SAMPLE_KEYS:
             out[k] = v[rows]
     if 'ov_off' in s:
         o = Overrides(np.asarray(s['ov_off'], np.int64), s['ov_opt'], s['ov_tok']).take(rows)
@@ -355,8 +355,10 @@ def keep_rows(s, rows, widths=None):
     if 't_off' in s:
         if widths is None:
             raise ValueError('keep_rows: a sample dict with a tail needs its tail widths')
-        t = Tail.from_arrays(s, widths).take(rows)
+        t = Tail.from_arrays(s, widths, full=False).take(rows)
         out.update(t_off=t.off, t_seg=t.seg, t_slot=t.slot, t_val=t.val)
+        if 'p_store' in s:                         # (prefix stores, docs/az.md 88: the rows' own, canonical)
+            out.update(Prefix.from_arrays(s, None).take(rows).arrays())
     return out
 
 

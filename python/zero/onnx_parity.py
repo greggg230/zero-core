@@ -318,7 +318,19 @@ def varlen_feeds(rows, sizes=None):
         # (the static graph's t_cap, docs/az.md 67: its length the most tokens of a row - head positions present by the
         # metadata's flags plus the row's tail tokens - rounded up to the metadata's t_align, as a GPU feeder does)
         from .onnx_export import static_t
-        n = presence_sparse(rows, sizes['presence']).sum(1) + np.diff(f['t_off'])
+        ntail = np.diff(f['t_off'])
+        if sizes.get('memory'):
+            # (docs/az.md 88: a row's memory tokens apart - `mem_cap` their most in a row (at least 1), rounded up to
+            # t_align as T is; the fixed graph's `tk_cap` the batch's trunk tail tokens (at least 1))
+            ism = np.isin(f['t_seg'].astype(np.int64), sizes['memory'])
+            rowt = np.repeat(np.arange(B), ntail)
+            nm = np.bincount(rowt[ism], minlength=B)
+            ntail = ntail - nm
+            a = max(1, int(sizes.get('t_align', 1)))
+            f['mem_cap'] = np.zeros(-(-max(1, int(nm.max(initial=0))) // a) * a, np.int32)
+            if sizes.get('fixed'):
+                f['tk_cap'] = np.zeros(max(1, int(ntail.sum())), np.int32)
+        n = presence_sparse(rows, sizes['presence']).sum(1) + ntail
         T = static_t(n, sizes.get('t_align', 1))
         f['t_cap'] = np.zeros(T, np.int32)
         if sizes.get('fixed'):
@@ -334,7 +346,7 @@ def varlen_feeds(rows, sizes=None):
                 if hit.any():
                     mr = max(mr, int(np.bincount(r[hit], minlength=B).max()))
             f['m_cap'] = np.zeros(mr, np.int32)
-        if B * (T + len(sizes['presence']) + 1) + len(f['t_seg']) + 1 > INT32_MAX:
+        if B * (T + len(sizes['presence']) + 1 + len(f.get('mem_cap', ())) + 1) + len(f['t_seg']) + 1 > INT32_MAX:
             raise ValueError(f'a piece of {B} rows padded to {T} tokens: places of the static graph pass 2^31')
     if sizes is not None:
         m = int32_bound(B, len(rows.xs_idx), rows.F, sizes['actions'], sizes['tail_width'], f['t_off'],
@@ -359,6 +371,10 @@ def graph_sizes(sess):
         if m.get('fixed') == '1':
             out['fixed'] = True
             out['runs'] = json.loads(m['runs'])
+        if m.get('memory'):
+            # (docs/az.md 88: a memory network's static / fixed graph - T counts a row's head and trunk tail tokens, its
+            # memory tokens `mem_cap`, the fixed graph's trunk tail tokens `tk_cap`)
+            out['memory'] = [int(j) for j in json.loads(m['memory'])['segments']]
     return out
 
 
@@ -455,9 +471,14 @@ def static_answer(model, rows):
     if kw:
         from . import rows as R
         from .infer import ov_torch
+        tk = {}
+        if 'tail' in kw and getattr(model, 'mem', None):
+            # (docs/az.md 88: forward_static takes the memory tokens apart from the trunk's tail - `mem` - and the
+            # overrides resolved against the trunk's tail, where a memory token is none: refused, as forward refuses it)
+            kw['tail'], mt = kw['tail'].split_memory(model.mem)
+            tk['mem'] = mt.memory_torch('cpu')
         tc = kw['tail'].counts() if 'tail' in kw else np.zeros(rows.B, np.int64)
         full, n = R.token_full(P, tc, model.n_tok, 1)
-        tk = {}
         if 'tail' in kw:
             tk['tail'] = kw['tail'].to_torch('cpu')
         if 'ov' in kw:

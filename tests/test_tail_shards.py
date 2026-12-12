@@ -97,10 +97,10 @@ def test_refusals(tmp_path, S):
     # R7: a newer version
     z = dict(np.load(paths[0]))
     meta = json.loads(str(z.pop('meta')))
-    meta['x_version'] = 3
-    bad = str(tmp_path / 'v3.npz')
+    meta['x_version'] = 4
+    bad = str(tmp_path / 'v4.npz')
     np.savez(bad, meta=np.array(json.dumps(meta)), **z)
-    with pytest.raises(ValueError, match='up to version 2'):
+    with pytest.raises(ValueError, match='up to version 3'):
         data.read_shard(bad)
     # convert: v2 stays sparse v2, never dense
     with pytest.raises(ValueError, match='never dense'):

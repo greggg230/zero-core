@@ -52,5 +52,5 @@ pub(crate) mod peek_game;
 pub(crate) mod counter_game;
 
 pub use game::{belief_weight, team_of, Belief, Bot, KeyObs, Next, SearchGame, MAX_SEATS};
-pub use tail::{pack_tok, unpack_tok, TailBuf, TailRow, TailSeg};
+pub use tail::{pack_tok, unpack_tok, PrefixDedup, TailBuf, TailRow, TailSeg};
 pub use rng::Rng;

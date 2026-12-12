@@ -171,26 +171,338 @@ impl TailBuf {
 
     /// A copy of the (sealed) tokens as a record's row.
     pub fn to_row(&self) -> TailRow {
-        TailRow { seg: self.seg.clone(), slot: self.slot.clone(), val: self.val.clone() }
+        TailRow { seg: self.seg.clone(), slot: self.slot.clone(), val: self.val.clone(), pre: None }
     }
 }
 
 /// A sealed row's tail tokens (records, samples): sorted by (seg, slot), each token's floats consecutive in
-/// `val` (`width(seg)` each).
-#[derive(Clone, Debug, Default, PartialEq)]
+/// `val` (`width(seg)` each). A record of a game with prefix segments (`SearchGame::PREFIX_SEGS`, docs/az.md 88)
+/// holds its prefix-segment tokens in its seat's store instead (`pre`: the first `len[k]` tokens of each of the
+/// store's segment lists, after the row's own tokens): `seg` / `slot` / `val` are then the row's other tokens.
+#[derive(Clone, Debug, Default)]
 pub struct TailRow {
     pub seg: Vec<u16>,
     pub slot: Vec<u32>,
     pub val: Vec<f32>,
+    pub pre: Option<PrefixRef>,
+}
+
+impl PartialEq for TailRow {
+    /// The same full rows (`full`): own tokens and prefix tokens alike, however stored.
+    fn eq(&self, o: &TailRow) -> bool {
+        if self.pre.is_none() && o.pre.is_none() {
+            return self.seg == o.seg && self.slot == o.slot && self.val.iter().map(|v| v.to_bits()).eq(o.val.iter().map(|v| v.to_bits()));
+        }
+        let (a, b) = (self.full(), o.full());
+        a.seg == b.seg && a.slot == b.slot && a.val.iter().map(|v| v.to_bits()).eq(b.val.iter().map(|v| v.to_bits()))
+    }
 }
 
 impl TailRow {
+    /// The row's tokens: its own and its prefix's (the row limit counts them all).
     pub fn len(&self) -> usize {
-        self.seg.len()
+        self.seg.len() + self.pre.as_ref().map_or(0, |p| p.tokens())
     }
     pub fn is_empty(&self) -> bool {
-        self.seg.is_empty()
+        self.len() == 0
     }
+    /// The full row (`pre` None): its own tokens, then each prefix segment's first `len[k]` store tokens densified
+    /// - the row the game wrote, bit for bit.
+    pub fn full(&self) -> TailRow {
+        let mut out = TailRow { seg: self.seg.clone(), slot: self.slot.clone(), val: self.val.clone(), pre: None };
+        if let Some(p) = &self.pre {
+            let st = p.store.lock();
+            for (k, sg) in st.segs.iter().enumerate() {
+                for j in 0..p.len[k] as usize {
+                    out.seg.push(st.seg_ids[k]);
+                    out.slot.push(sg.slot[j]);
+                    let o = out.val.len();
+                    out.val.resize(o + st.widths[k], 0.0);
+                    for q in sg.nz[j] as usize..sg.nz[j + 1] as usize {
+                        out.val[o + sg.col[q] as usize] = sg.val[q];
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One prefix segment's tokens in a store (`PrefixStore`): token j's slot `slot[j]`, its non-zero floats (bits not 0:
+/// a -0.0 is kept) at columns `col[nz[j]..nz[j + 1]]` with values `val[..]`.
+#[derive(Clone, Debug, Default)]
+pub struct StoreSeg {
+    pub slot: Vec<u32>,
+    pub nz: Vec<u32>,
+    pub col: Vec<u16>,
+    pub val: Vec<f32>,
+}
+
+impl StoreSeg {
+    fn new() -> StoreSeg {
+        StoreSeg { slot: Vec::new(), nz: vec![0], col: Vec::new(), val: Vec::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.slot.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.slot.is_empty()
+    }
+    /// Append a token (its dense floats).
+    fn push(&mut self, slot: u32, v: &[f32]) {
+        self.slot.push(slot);
+        for (c, &x) in v.iter().enumerate() {
+            if x.to_bits() != 0 {
+                self.col.push(c as u16);
+                self.val.push(x);
+            }
+        }
+        self.nz.push(self.col.len() as u32);
+    }
+    /// Token j equals (slot, dense floats `v`) bit for bit.
+    fn same(&self, j: usize, slot: u32, v: &[f32]) -> bool {
+        if self.slot[j] != slot {
+            return false;
+        }
+        let (mut q, end) = (self.nz[j] as usize, self.nz[j + 1] as usize);
+        for (c, &x) in v.iter().enumerate() {
+            if x.to_bits() != 0 {
+                if q >= end || self.col[q] as usize != c || self.val[q].to_bits() != x.to_bits() {
+                    return false;
+                }
+                q += 1;
+            }
+        }
+        q == end
+    }
+}
+
+/// A seat's prefix tokens of one game (docs/az.md 88): per prefix segment (`SearchGame::PREFIX_SEGS`, in order) the
+/// tokens the seat's rows hold, each once, sparse. Append-only: a row references the first `len[k]` tokens of each
+/// list, which never change.
+#[derive(Debug)]
+pub struct PrefixStore {
+    pub seg_ids: Vec<u16>,
+    pub widths: Vec<usize>,
+    pub segs: Vec<StoreSeg>,
+}
+
+/// A shared store (records of one seat hold it; `PrefixDedup` appends to it while the game plays).
+#[derive(Clone)]
+pub struct SharedStore(std::sync::Arc<std::sync::Mutex<PrefixStore>>);
+
+impl SharedStore {
+    fn new(st: PrefixStore) -> SharedStore {
+        SharedStore(std::sync::Arc::new(std::sync::Mutex::new(st)))
+    }
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, PrefixStore> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The store's identity (the same store, however many records hold it).
+    pub fn id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as *const () as usize
+    }
+}
+
+impl std::fmt::Debug for SharedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedStore({:#x})", self.id())
+    }
+}
+
+/// A row's prefix tokens: the first `len[k]` tokens of `store`'s segment list k.
+#[derive(Clone, Debug)]
+pub struct PrefixRef {
+    pub store: SharedStore,
+    pub len: Vec<u32>,
+}
+
+impl PrefixRef {
+    pub fn tokens(&self) -> usize {
+        self.len.iter().map(|&n| n as usize).sum()
+    }
+}
+
+/// Whether `pre` (a game's `PREFIX_SEGS`) is a valid set of prefix segments of `tails` (its `TAILS`): ascending, each
+/// a tail segment, and together the last tail segments (so a sealed row's prefix tokens end it).
+pub const fn prefix_segs_ok(tails: &[TailSeg], pre: &[u16]) -> bool {
+    let (n, k) = (tails.len(), pre.len());
+    if k > n {
+        return false;
+    }
+    let mut i = 0;
+    while i < k {
+        if tails[n - k + i].seg != pre[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The per-seat prefix stores of one game (docs/az.md 88): `split` moves a sealed row's prefix-segment tokens into
+/// its seat's current store - appended where the row holds more of a segment than the store, the row's `pre`
+/// referencing them - so a game holds each prefix token once. A row whose tokens are not those of the store
+/// (divergence: a token the store holds differs) starts a new store, the seat's current one from then on.
+#[derive(Debug, Default)]
+pub struct PrefixDedup {
+    seg_ids: Vec<u16>,
+    widths: Vec<usize>,
+    seats: Vec<Option<SharedStore>>,
+}
+
+impl PrefixDedup {
+    /// `pre`: the game's prefix segments (`SearchGame::PREFIX_SEGS`) of its tail segments `tails` (none: `split`
+    /// changes nothing).
+    pub fn new(tails: &[TailSeg], pre: &[u16]) -> PrefixDedup {
+        let widths = pre.iter().map(|&s| tails.iter().find(|t| t.seg == s).map_or(0, |t| t.width)).collect();
+        PrefixDedup { seg_ids: pre.to_vec(), widths, seats: Vec::new() }
+    }
+
+    /// Forget every seat's store (a new game / episode / branch: its records start again).
+    pub fn reset(&mut self) {
+        self.seats.clear();
+    }
+
+    /// Seat `seat`'s sealed row `t` with its prefix tokens moved to the seat's store (`pre`; None when the row has
+    /// none). A row of a game without prefix segments is returned as it is.
+    pub fn split(&mut self, seat: usize, mut t: TailRow) -> TailRow {
+        if self.seg_ids.is_empty() {
+            return t;
+        }
+        assert!(t.pre.is_none(), "internal: PrefixDedup::split of a split row");
+        let first = self.seg_ids[0];
+        let i0 = t.seg.iter().position(|&s| s >= first).unwrap_or(t.seg.len());
+        if i0 == t.seg.len() {
+            return t;
+        }
+        let k_of = |s: u16| self.seg_ids.iter().position(|&x| x == s).unwrap_or_else(|| panic!("internal: tail token of segment {s} among the prefix segments {:?}", self.seg_ids));
+        // own floats before i0
+        let mut fo = 0usize;
+        // (the widths of the own tokens: from the prefix widths' complement - the floats are consecutive, so the
+        // own floats are those before the prefix tokens' floats, whose widths we know)
+        let pre_floats: usize = t.seg[i0..].iter().map(|&s| self.widths[k_of(s)]).sum();
+        assert!(pre_floats <= t.val.len(), "internal: a row's prefix tokens past its floats");
+        fo += t.val.len() - pre_floats;
+        let kk = self.seg_ids.len();
+        let mut cnt = vec![0u32; kk];
+        for &s in &t.seg[i0..] {
+            cnt[k_of(s)] += 1;
+        }
+        if self.seats.len() <= seat {
+            self.seats.resize(seat + 1, None);
+        }
+        // does the row agree with the seat's current store (each segment's common part)?
+        let agree = match &self.seats[seat] {
+            None => false,
+            Some(st) => {
+                let st = st.lock();
+                let (mut ok, mut j, mut f) = (true, i0, fo);
+                for k in 0..kk {
+                    let sg = &st.segs[k];
+                    let m = (cnt[k] as usize).min(sg.len());
+                    for q in 0..cnt[k] as usize {
+                        let w = self.widths[k];
+                        if q < m && ok && !sg.same(q, t.slot[j], &t.val[f..f + w]) {
+                            ok = false;
+                        }
+                        j += 1;
+                        f += w;
+                    }
+                }
+                ok
+            }
+        };
+        if !agree {
+            let segs = (0..kk).map(|_| StoreSeg::new()).collect();
+            self.seats[seat] = Some(SharedStore::new(PrefixStore { seg_ids: self.seg_ids.clone(), widths: self.widths.clone(), segs }));
+        }
+        let store = self.seats[seat].clone().unwrap();
+        {
+            let mut st = store.lock();
+            let (mut j, mut f) = (i0, fo);
+            for k in 0..kk {
+                let w = self.widths[k];
+                let have = st.segs[k].len();
+                for q in 0..cnt[k] as usize {
+                    if q >= have {
+                        st.segs[k].push(t.slot[j], &t.val[f..f + w]);
+                    }
+                    j += 1;
+                    f += w;
+                }
+            }
+        }
+        t.seg.truncate(i0);
+        t.slot.truncate(i0);
+        t.val.truncate(fo);
+        t.pre = Some(PrefixRef { store, len: cnt });
+        t
+    }
+}
+
+/// The stores of `rows` (records' tails, in order) as arrays local to them (docs/az.md 88): the stores in the order of
+/// their first row, each segment list cut to the most any of these rows takes. -> (p_store [rows], p_len [rows * K],
+/// ps_off [S * K + 1], ps_slot, ps_nz [NS + 1], ps_col, ps_val) with `conv` applied to each value (a value whose
+/// converted bits are 0 dropped: `conv` = identity for float32 samples, the float16 cast for shards).
+pub struct PrefixArrays<V> {
+    pub store: Vec<i32>,
+    pub len: Vec<u32>,
+    pub off: Vec<i64>,
+    pub slot: Vec<u32>,
+    pub nz: Vec<i64>,
+    pub col: Vec<u16>,
+    pub val: Vec<V>,
+}
+
+pub fn prefix_arrays<'a, V, I, F, Z>(rows: I, k: usize, conv: F, zero: Z) -> PrefixArrays<V>
+where
+    I: IntoIterator<Item = &'a TailRow>,
+    F: Fn(f32) -> V,
+    Z: Fn(&V) -> bool,
+{
+    let mut out = PrefixArrays { store: Vec::new(), len: Vec::new(), off: vec![0], slot: Vec::new(), nz: vec![0], col: Vec::new(), val: Vec::new() };
+    let mut ids: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut stores: Vec<(SharedStore, Vec<u32>)> = Vec::new();
+    for t in rows {
+        match &t.pre {
+            None => {
+                out.store.push(-1);
+                out.len.extend(std::iter::repeat(0).take(k));
+            }
+            Some(p) => {
+                assert_eq!(p.len.len(), k, "internal: a row's prefix of {} segments, the arrays' {k}", p.len.len());
+                let s = *ids.entry(p.store.id()).or_insert_with(|| {
+                    stores.push((p.store.clone(), vec![0; k]));
+                    stores.len() - 1
+                });
+                for (m, &n) in stores[s].1.iter_mut().zip(&p.len) {
+                    *m = (*m).max(n);
+                }
+                out.store.push(s as i32);
+                out.len.extend_from_slice(&p.len);
+            }
+        }
+    }
+    for (st, lens) in &stores {
+        let st = st.lock();
+        for (kk, &n) in lens.iter().enumerate() {
+            let sg = &st.segs[kk];
+            for j in 0..n as usize {
+                out.slot.push(sg.slot[j]);
+                for q in sg.nz[j] as usize..sg.nz[j + 1] as usize {
+                    let v = conv(sg.val[q]);
+                    if !zero(&v) {
+                        out.col.push(sg.col[q]);
+                        out.val.push(v);
+                    }
+                }
+                out.nz.push(out.col.len() as i64);
+            }
+            out.off.push(out.slot.len() as i64);
+        }
+    }
+    out
 }
 
 /// An override's target token (docs/search.md 2.15): `(seg << 40) | (col << 32) | slot`.

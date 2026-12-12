@@ -876,19 +876,42 @@ pub struct StaticTokens {
     /// The fixed graph's (metadata `fixed` 1, zero-core docs/az.md 79): the runs of features [lo, hi) it reads a row's
     /// non-zeros in (metadata `runs`); empty for the static graph.
     pub runs: Vec<(usize, usize)>,
+    /// A memory network's memory segments (zero-core docs/az.md 88: metadata `memory`'s `segments`; empty without):
+    /// their tail tokens count in no row's T but in the graph's `mem_cap` (and the fixed graph's `tk_cap` the others).
+    pub memory: Vec<i32>,
 }
 
 impl StaticTokens {
-    /// A piece's T (`t_cap`'s length): the most tokens of its rows (head + tail), at least 2, rounded up to `align`.
-    pub fn t_for(&self, b: &Batch, idx: &[usize], t_off: &[i64], align: usize) -> usize {
+    /// A piece's T (`t_cap`'s length): the most tokens of its rows (head + tail; a memory network's trunk tail only, the
+    /// piece's tail segments `t_seg`), at least 2, rounded up to `align`.
+    pub fn t_for(&self, b: &Batch, idx: &[usize], t_off: &[i64], t_seg: &[i32], align: usize) -> usize {
         let mut most = 2usize;
         for (k, &r) in idx.iter().enumerate() {
             let (lo, hi) = (b.xs_off[r] as usize, b.xs_off[r + 1] as usize);
             let heads = self.always + (lo..hi).filter(|&j| self.flag.get(b.xs_idx[j] as usize).copied().unwrap_or(false) && b.xs_val[j] > 0.5).count();
-            most = most.max(heads + (t_off[k + 1] - t_off[k]) as usize);
+            let (a, z) = (t_off[k] as usize, t_off[k + 1] as usize);
+            let tail = (z - a) - t_seg[a..z].iter().filter(|s| self.memory.contains(s)).count();
+            most = most.max(heads + tail);
         }
         let a = align.max(1);
         most.div_ceil(a) * a
+    }
+
+    /// A memory network's capacities for a piece (zero-core docs/az.md 88): (`mem_cap`'s length - its rows' most memory
+    /// tokens, at least 1, rounded up to `align` -, its trunk tail tokens); (0, 0) for a network without memory.
+    pub fn mem_caps(&self, t_off: &[i64], t_seg: &[i32], align: usize) -> (usize, usize) {
+        if self.memory.is_empty() {
+            return (0, 0);
+        }
+        let (mut most, mut nk) = (1usize, 0usize);
+        for w in t_off.windows(2) {
+            let (a, z) = (w[0] as usize, w[1] as usize);
+            let m = t_seg[a..z].iter().filter(|s| self.memory.contains(s)).count();
+            most = most.max(m);
+            nk += (z - a) - m;
+        }
+        let a = align.max(1);
+        (most.div_ceil(a) * a, nk)
     }
 
     /// The fixed graph's tokens (not the static graph's).
@@ -956,7 +979,17 @@ pub fn static_of(meta: &[(String, String)], path: &Path, features: usize) -> Res
             Err(_) => always += 1,
         }
     }
-    Ok(Some(StaticTokens { always, flag, n_tok: pres.len() + 1, runs }))
+    Ok(Some(StaticTokens { always, flag, n_tok: pres.len() + 1, runs, memory: memory_of(meta, path)? }))
+}
+
+/// A graph's memory segments (zero-core docs/az.md 88: metadata `memory` {"segments": [...], ...}); empty without.
+pub fn memory_of(meta: &[(String, String)], path: &Path) -> Result<Vec<i32>, String> {
+    let Some(raw) = meta.iter().find(|e| e.0 == "memory").map(|e| e.1.as_str()) else {
+        return Ok(Vec::new());
+    };
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("{}: metadata memory: {e}", path.display()))?;
+    let segs = v.get("segments").and_then(|s| s.as_array()).ok_or_else(|| format!("{}: metadata memory without segments", path.display()))?;
+    segs.iter().map(|s| s.as_i64().map(|x| x as i32).ok_or_else(|| format!("{}: metadata memory segment {s}", path.display()))).collect()
 }
 
 /// The graph's metadata and inputs / outputs checked against `want` (phase 0a's "For phase 0b" point 1; zero-onnx/2:
@@ -993,7 +1026,15 @@ fn check_graph(s: &Session, meta: &[(String, String)], path: &Path, want: &Expec
     } else {
         &[]
     };
-    for name in ["x_ptr", "x_idx", "x_val", "n_players", "belief"].iter().chain(more).chain(stat) {
+    // (a memory network's static / fixed graph: its memory capacities, zero-core docs/az.md 88)
+    let mem: &[&str] = if stat.is_empty() || get("memory").is_none() {
+        &[]
+    } else if get("fixed") == Some("1") {
+        &["mem_cap", "tk_cap"]
+    } else {
+        &["mem_cap"]
+    };
+    for name in ["x_ptr", "x_idx", "x_val", "n_players", "belief"].iter().chain(more).chain(stat).chain(mem) {
         if !s.inputs().iter().any(|i| i.name() == *name) {
             return Err(format!("{}: no input {name:?}", path.display()));
         }
@@ -1163,9 +1204,9 @@ fn graph_session(rt: &Runtime, ord: u32, threads: usize, path: &Path, caps: &cra
     sb = sb.with_intra_op_spinning(false).map_err(oerr)?;
     sb = sb.with_memory_pattern(false).map_err(oerr)?;
     sb = sb.with_deterministic_compute(true).map_err(oerr)?;
-    for (k, v) in [("B", caps.b), ("nnz", caps.nnz), ("K", caps.k), ("NT", caps.nt), ("L", caps.l), ("NO", caps.no), ("T", caps.t), ("S", caps.s), ("MR", caps.mr)] {
-        // (S and MR the fixed graph's only)
-        if v > 0 || !matches!(k, "S" | "MR") {
+    for (k, v) in [("B", caps.b), ("nnz", caps.nnz), ("K", caps.k), ("NT", caps.nt), ("L", caps.l), ("NO", caps.no), ("T", caps.t), ("S", caps.s), ("MR", caps.mr), ("MEM", caps.mem), ("NK", caps.nk)] {
+        // (S and MR the fixed graph's only; MEM a memory network's, NK its fixed graph's: zero-core docs/az.md 88)
+        if v > 0 || !matches!(k, "S" | "MR" | "MEM" | "NK") {
             sb = sb.with_dimension_override(k, v as i64).map_err(oerr)?;
         }
     }
@@ -1467,8 +1508,9 @@ impl InferenceSession {
         // docs/az.md 67; its padded rows' places B (T + n_tok + 1) + NT + 1 below 2^31 too)
         let t_cap = match (&self.static_tok, &vr) {
             (Some(st), Some(v)) => {
-                let t = st.t_for(b, idx, &v.t_off, t_align.unwrap_or(1) as usize);
-                let m = (n as u64) * (t + st.n_tok + 1) as u64 + v.t_seg.len() as u64 + 1;
+                let t = st.t_for(b, idx, &v.t_off, &v.t_seg, t_align.unwrap_or(1) as usize);
+                let (mc, _) = st.mem_caps(&v.t_off, &v.t_seg, t_align.unwrap_or(1) as usize);
+                let m = (n as u64) * (t + st.n_tok + 1 + mc + 1) as u64 + v.t_seg.len() as u64 + 1;
                 if m >= 1 << 31 {
                     return Err(format!("a piece of {n} rows padded to {t} tokens: the static graph's places could reach {m}, past 2^31 (smaller pieces)"));
                 }
@@ -1481,6 +1523,11 @@ impl InferenceSession {
             Some(st) if st.fixed() && vr.is_some() => st.fixed_caps(b, idx),
             _ => (0, 0),
         };
+        // (a memory network's, zero-core docs/az.md 88: `mem_cap`'s length and the piece's trunk tail tokens)
+        let (mem_cap, nk) = match (&self.static_tok, &vr) {
+            (Some(st), Some(v)) => st.mem_caps(&v.t_off, &v.t_seg, t_align.unwrap_or(1) as usize),
+            _ => (0, 0),
+        };
         let v2 = vr.is_some();
         if let (Some(_), Some(v), Some(t)) = (self.graphs.as_ref(), vr.as_ref(), t_cap) {
             let piece = crate::cudagraph::Piece {
@@ -1488,7 +1535,7 @@ impl InferenceSession {
                 opt_off: v.opt_off.clone(), opt_action: v.opt_action.clone(), t_off: v.t_off.clone(), t_seg: v.t_seg.clone(),
                 t_slot_hi: v.t_slot_hi.clone(), t_slot_lo: v.t_slot_lo.clone(), t_val: v.t_val.clone(), ov_off: v.ov_off.clone(),
                 ov_opt: v.ov_opt.clone(), ov_seg: v.ov_seg.clone(), ov_col: v.ov_col.clone(), ov_slot_hi: v.ov_slot_hi.clone(),
-                ov_slot_lo: v.ov_slot_lo.clone(), t, s: s_cap, mr: m_cap,
+                ov_slot_lo: v.ov_slot_lo.clone(), t, s: s_cap, mr: m_cap, mem: mem_cap, nk,
             };
             let (rt, threads) = (self.rt, self.threads);
             let ord = match &self.binding {
@@ -1538,6 +1585,15 @@ impl InferenceSession {
                         "s_cap" => Tensor::from_array((vec![s_cap as i64], vec![0i32; s_cap])).map_err(oerr)?,
                         "m_cap" => Tensor::from_array((vec![m_cap as i64], vec![0i32; m_cap])).map_err(oerr)?,
                     ]);
+                }
+                if mem_cap > 0 {
+                    // (a memory network's, zero-core docs/az.md 88: a row's memory tokens at most; the fixed graph's
+                    // trunk tail tokens of the piece at most, at least 1)
+                    inputs.extend(ort::inputs!["mem_cap" => Tensor::from_array((vec![mem_cap as i64], vec![0i32; mem_cap])).map_err(oerr)?]);
+                    if m_cap > 0 {
+                        let k = nk.max(1);
+                        inputs.extend(ort::inputs!["tk_cap" => Tensor::from_array((vec![k as i64], vec![0i32; k])).map_err(oerr)?]);
+                    }
                 }
             } else if let Some(a) = t_align {
                 // (the fast graph's optional input, a GPU's: zero-core docs/az.md 66)
@@ -2070,6 +2126,35 @@ mod tests {
         assert_eq!(t_align_for(ProviderKind::Cuda, &[]), None);
         assert_eq!(t_align_for(ProviderKind::Cuda, &[("t_align".to_string(), "1".to_string())]), None);
         assert_eq!(t_align_for(ProviderKind::Cuda, &[("t_align".to_string(), "99".to_string())]), None);
+    }
+
+    #[test]
+    fn a_memory_networks_static_tokens_count_the_memory_apart() {
+        // (zero-core docs/az.md 88) metadata: one flagged head slot (feature 1), memory segments 5 and 6
+        let g = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let p = Path::new("m.onnx");
+        let meta = g(&[("static", "1"), ("presence", "[1, -1]"), ("memory", r#"{"segments": [5, 6], "dim": 64, "heads": 2}"#)]);
+        let st = static_of(&meta, p, 4).unwrap().unwrap();
+        assert_eq!(st.memory, vec![5, 6]);
+        assert!(static_of(&g(&[("static", "1"), ("presence", "[1]")]), p, 4).unwrap().unwrap().memory.is_empty());
+        assert!(static_of(&g(&[("static", "1"), ("presence", "[1]"), ("memory", "{}")]), p, 4).is_err());
+        // 3 rows: row 0 head slot present, 2 trunk + 5 memory tail tokens; row 1 1 trunk; row 2 3 memory
+        let mut b = Batch::default();
+        b.b = 3;
+        b.xs_off = vec![0, 1, 1, 1];
+        b.xs_idx = vec![1];
+        b.xs_val = vec![1.0];
+        let t_off = [0i64, 7, 8, 11];
+        let t_seg = [0, 1, 5, 5, 5, 6, 6, 1, 5, 5, 6];
+        // T: the head (global + always slot + flagged) and the trunk tail only - row 0: 3 + 2
+        assert_eq!(st.t_for(&b, &[0, 1, 2], &t_off, &t_seg, 1), 5);
+        assert_eq!(st.t_for(&b, &[0, 1, 2], &t_off, &t_seg, 8), 8);
+        assert_eq!(st.mem_caps(&t_off, &t_seg, 1), (5, 3));
+        assert_eq!(st.mem_caps(&t_off, &t_seg, 8), (8, 3));
+        assert_eq!(st.mem_caps(&[0, 1], &[0], 8), (8, 1));
+        let plain = StaticTokens { memory: Vec::new(), ..st.clone() };
+        assert_eq!(plain.t_for(&b, &[0, 1, 2], &t_off, &t_seg, 1), 10);
+        assert_eq!(plain.mem_caps(&t_off, &t_seg, 1), (0, 0));
     }
 
     #[test]

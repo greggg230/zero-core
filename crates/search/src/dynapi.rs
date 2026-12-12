@@ -27,6 +27,8 @@ pub struct GameInfo {
     pub option_pointers: bool,
     pub max_row_tokens: Option<usize>,
     pub head_tokens: usize,
+    /// The prefix segments (`PREFIX_SEGS`, docs/az.md 88; empty: none).
+    pub prefix_segs: Vec<u16>,
 }
 
 pub fn game_info<G: SearchGame>() -> GameInfo {
@@ -42,6 +44,7 @@ pub fn game_info<G: SearchGame>() -> GameInfo {
         option_pointers: G::OPTION_POINTERS,
         max_row_tokens: (G::MAX_ROW_TOKENS != usize::MAX).then_some(G::MAX_ROW_TOKENS),
         head_tokens: G::HEAD_TOKENS,
+        prefix_segs: G::PREFIX_SEGS.to_vec(),
     }
 }
 

@@ -102,7 +102,12 @@ def describe_tail(c, ent):
     kinds = ', '.join(f'{k} {name}' for k, name in zip(n, ('NaN', '+inf', '-inf')) if k)
     out = f't_val: {len(ent)} tail float(s) {head(ent)}'
     nt = len(c.get('t_seg', ()))
-    if nt and len(c['t_val']) % nt == 0 and 't_ptr' in c:
+    if 't_nnz' in c and 't_ptr' in c:              # (a v3 shard's sparse floats: each token's count, docs/az.md 88.2)
+        nz = np.cumsum(np.asarray(c['t_nnz'], np.int64))
+        tok = np.unique(np.searchsorted(nz, np.asarray(ent), side='right'))
+        rows = np.unique(np.searchsorted(np.asarray(c['t_ptr'], np.int64), tok, side='right') - 1)
+        out += f' of token(s) {head(tok)} in sample row(s) {head(rows)}'
+    elif nt and len(c['t_val']) % nt == 0 and 't_ptr' in c:
         tok = np.unique(np.asarray(ent) // (len(c['t_val']) // nt))
         rows = np.unique(np.searchsorted(np.asarray(c['t_ptr'], np.int64), tok, side='right') - 1)
         out += f' of token(s) {head(tok)} in sample row(s) {head(rows)}'
@@ -130,6 +135,15 @@ def shard_problems(c):
         ent = nonfinite_rows(np.asarray(c['t_val']))
         if len(ent):
             probs.append(describe_tail(c, ent))
+    if 'ps_val' in c:
+        # (a v3 shard's / sample dict's prefix stores, docs/az.md 88: their values, each one a float of the rows)
+        ent = nonfinite_rows(np.asarray(c['ps_val']))
+        if len(ent):
+            if 'ps_nz' in c:
+                tok = np.unique(np.searchsorted(np.asarray(c['ps_nz'], np.int64), ent, side='right') - 1)
+            else:                                   # (a shard's counts)
+                tok = np.unique(np.searchsorted(np.cumsum(np.asarray(c['ps_nnz'], np.int64)), ent, side='right'))
+            probs.append(f'ps_val: {len(ent)} prefix float(s) {head(ent)} of store token(s) {head(tok)}')
     return probs
 
 

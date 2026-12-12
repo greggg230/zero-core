@@ -86,6 +86,18 @@ returns the v2 members with the features; the features alone (`shard_features`) 
 tail token or override unless `head_only` (R10). A window for a network with tail segments (`Window(layout=...)`)
 loads them as `Window.tail` / `Window.ov` and refuses shards of other tail segments or without them (v1, R9); a
 window for a network without them refuses a shard with any tail token or override (R11: never a silent drop).
+
+Shard format v3 (prefix segments, docs/az.md 88: a game with `prefix_segs`, its history): format v2 with the rows'
+prefix-segment tokens kept once per seat's store (`x_version` 3: older readers refuse it - they would drop those
+tokens), meta `p_segs` after `max_row_tokens`, and after `ov_tok` the members `p_store` int32 [N], `p_len` uint32
+[N * K], `ps_off` int64, `ps_slot` uint32, `ps_nnz` uint16 (each store token's count of non-zero floats), `ps_col`
+uint16, `ps_val` float16 (zero/rows.py's format, its `ps_nz` offsets as counts; canonical stores, a value whose float16
+is +0 dropped). `t_*` hold each row's other tokens, their floats sparse too (docs/az.md 88.2): `t_ptr`, `t_seg`,
+`t_slot` as in v2, then `t_nnz` uint16 [NT] (each token's count of non-zero floats), `t_col` uint16 (their columns) and
+`t_val` float16 (the floats whose float16 bits are not 0, not each token's dense floats). The window keeps both as they
+are (`rows.PTail` of an `rows.STail` and a `rows.Prefix`): `Window.tail.take(idx)` gives full dense rows,
+`Window.batch(tokens=...)` gives the memory tokens sparse (`out['mem']`, `rows.memory_mem`) without dense memory on the
+host.
 """
 import glob
 import json
@@ -110,9 +122,12 @@ WINDOW_THREADS = int(os.environ.get('ZERO_WINDOW_THREADS', '0')) or min(8, os.cp
 X_SPARSE = 'sparse'               # meta `x_format` of a sparse shard (module docstring)
 X_VERSION = 1                     # the sparse format's version of a shard without variable-length rows
 X_VERSION_ROWS = 2                # ... of a shard with them (a game with tail segments / pointer overrides)
-X_VERSION_MAX = 2                 # the newest version this build reads (R7: a newer one is refused)
+X_VERSION_PREFIX = 3              # ... of a shard with prefix stores (a game with prefix segments, docs/az.md 88)
+X_VERSION_MAX = 3                 # the newest version this build reads (R7: a newer one is refused)
 X_SPARSE_KEYS = ('x_ptr', 'x_idx', 'x_val')
 ROW_KEYS = ('t_ptr', 't_seg', 't_slot', 't_val', 'ov_ptr', 'ov_opt', 'ov_tok')    # format v2's members
+ROW_KEYS_V3 = ('t_ptr', 't_seg', 't_slot', 't_nnz', 't_col', 't_val', 'ov_ptr', 'ov_opt', 'ov_tok')   # format v3's
+PREFIX_KEYS = ('p_store', 'p_len', 'ps_off', 'ps_slot', 'ps_nnz', 'ps_col', 'ps_val')    # format v3's (+ meta p_segs)
 
 
 def shard_format(cfg, info=None):
@@ -133,8 +148,11 @@ def rows_meta(info):
     'max_row_tokens'}; {} for a game without (the meta of before)."""
     if not info or not (info.get('tails') or info.get('option_pointers')):
         return {}
-    return {'t_segs': R.info_segs(info), 'option_pointers': bool(info.get('option_pointers')),
-            'max_row_tokens': info.get('max_row_tokens')}
+    out = {'t_segs': R.info_segs(info), 'option_pointers': bool(info.get('option_pointers')),
+           'max_row_tokens': info.get('max_row_tokens')}
+    if info.get('prefix_segs'):                    # (format v3, docs/az.md 88: the meta of before without)
+        out['p_segs'] = [int(x) for x in info['prefix_segs']]
+    return out
 
 
 def _rows_shard(meta):
@@ -169,14 +187,18 @@ def _sparse_stored(files, meta, path):
                          f'reads {X_SPARSE!r} up to version {X_VERSION_MAX} (a newer zero-core wrote it)')
     if any(k not in files for k in X_SPARSE_KEYS) or 'x_cols' not in meta:
         raise ValueError(f'shard {path}: a sparse shard without {X_SPARSE_KEYS} / meta x_cols')
-    if v >= X_VERSION_ROWS and (any(k not in files for k in ROW_KEYS) or 't_segs' not in meta):
-        raise ValueError(f'shard {path}: a version {v} shard without {ROW_KEYS} / meta t_segs')
+    rk = ROW_KEYS_V3 if v >= X_VERSION_PREFIX else ROW_KEYS
+    if v >= X_VERSION_ROWS and (any(k not in files for k in rk) or 't_segs' not in meta):
+        raise ValueError(f'shard {path}: a version {v} shard without {rk} / meta t_segs')
+    if v >= X_VERSION_PREFIX and (any(k not in files for k in PREFIX_KEYS) or not meta.get('p_segs')):
+        raise ValueError(f'shard {path}: a version {v} shard without {PREFIX_KEYS} / meta p_segs')
     return True
 
 
 def _shard_has_rows(p):
     """Whether a shard's arrays (`read_shard(dense=False)`) hold any tail token or override."""
-    return any(k in p and len(p[k]) and int(p[k][-1]) > 0 for k in ('t_ptr', 'ov_ptr'))
+    return any(k in p and len(p[k]) and int(p[k][-1]) > 0 for k in ('t_ptr', 'ov_ptr')) \
+        or ('p_store' in p and bool(np.any(np.asarray(p['p_store']) >= 0)))
 
 
 def stored_rows(p, F=None):
@@ -247,7 +269,28 @@ def compact_rows(s, meta):
         o = {'ov_ptr': np.zeros(N + 1, np.int64), 'ov_opt': np.zeros(0, np.int32), 'ov_tok': np.zeros(0, np.int64)}
     if len(t['t_ptr']) != N + 1 or len(o['ov_ptr']) != N + 1:
         raise ValueError(f'samples of {N} rows with tail / override offsets of {len(t["t_ptr"])} / {len(o["ov_ptr"])}')
-    return {**t, **o}
+    out = {**t, **o}
+    if meta.get('p_segs'):
+        # format v3 (docs/az.md 88): the rows' stores, canonical (`Prefix.take`: the order of their first row, each list
+        # cut to the most a row takes), their values float16 (a +0 after the cast dropped) - the native worker's bytes
+        segs = [int(x) for x in meta['p_segs']]
+        if 'p_store' in s:
+            if [int(x) for x in s['p_segs']] != segs:
+                raise ValueError(f'samples of prefix segments {list(s["p_segs"])} for a shard of {segs} (p_segs)')
+            pre = R.Prefix.from_arrays(s, None)
+        else:                                       # (samples without stores: their rows' full tails in t_*)
+            pre = R.Prefix.empty(N, segs, None)
+        ps = pre.take(np.arange(N)).cast(np.float16).arrays(with_segs=False)
+        own = R.STail.of(R.Tail(out['t_ptr'], out['t_seg'], out['t_slot'], out['t_val'], shard_widths(meta)))
+        out = {**own.shard_arrays(), **o}
+        cnt = np.diff(ps.pop('ps_nz'))
+        if len(cnt) and int(cnt.max()) > 0xffff:
+            raise ValueError(f'a store token of {int(cnt.max())} non-zero floats (a shard counts them in uint16)')
+        out.update(p_store=ps['p_store'], p_len=ps['p_len'].astype(np.uint32), ps_off=ps['ps_off'],
+                   ps_slot=ps['ps_slot'], ps_nnz=cnt.astype(np.uint16), ps_col=ps['ps_col'], ps_val=ps['ps_val'])
+    elif 'p_store' in s:
+        raise ValueError('samples with prefix stores for a shard whose meta declares no prefix segments (p_segs)')
+    return out
 
 
 def compact_sparse(s):
@@ -270,7 +313,8 @@ def write_shard(path, s, meta, bad_path=None, compress=0):
             raise ValueError(f'shard {path}: tails / pointer overrides need a sparse shard (shard_sparse 1; R8)')
         c, cols = compact_sparse(s)
         c.update(compact_rows(s, meta))
-        meta = dict(meta, rows=int(len(c['player'])), x_version=X_VERSION_ROWS, x_cols=int(cols), x_nnz=int(len(c['x_val'])))
+        meta = dict(meta, rows=int(len(c['player'])), x_version=X_VERSION_PREFIX if meta.get('p_segs') else X_VERSION_ROWS,
+                    x_cols=int(cols), x_nnz=int(len(c['x_val'])))
     elif has_rows(s):
         raise ValueError(f'shard {path}: samples with tails / pointer overrides for a meta without format v2\'s '
                          f'(t_segs / option_pointers: `shard_format(cfg, info)`); they would be dropped')
@@ -334,7 +378,7 @@ def read_shard(path, dense=True, head_only=False):
         for k in X_SPARSE_KEYS:
             del out[k]
     if head_only:
-        for k in ROW_KEYS:
+        for k in ROW_KEYS_V3 + PREFIX_KEYS:
             out.pop(k, None)
     return out
 
@@ -349,9 +393,20 @@ def shard_tail(p, widths=None):
         return None, None
     if widths is not None and {s: v[:2] for s, v in sw.items()} != {int(s): tuple(v[:2]) for s, v in widths.items()}:
         raise ValueError(f'shard tail segments {meta.get("t_segs")} differ from the network\'s {widths} (R9)')
-    tail = R.Tail(p['t_ptr'], p['t_seg'], p['t_slot'], p['t_val'], sw) if sw else None
+    if sw and meta.get('p_segs'):
+        # (format v3, docs/az.md 88: the own tokens' floats sparse, the rows' prefix tokens in their stores - a PTail,
+        # `take` gives the full rows)
+        tail = R.PTail(R.STail.from_arrays(p, sw), shard_prefix(p, sw, meta['p_segs']))
+    else:
+        tail = R.Tail(p['t_ptr'], p['t_seg'], p['t_slot'], p['t_val'], sw) if sw else None
     ov = R.Overrides(p['ov_ptr'], p['ov_opt'], p['ov_tok']) if meta.get('option_pointers') else None
     return tail, ov
+
+
+def shard_prefix(p, widths, p_segs):
+    """A v3 shard's stores (`ps_nnz` counts: `rows.Prefix`'s `ps_nz` offsets) as a `rows.Prefix`."""
+    nz = np.concatenate([np.zeros(1, np.int64), np.cumsum(np.asarray(p['ps_nnz']).astype(np.int64))])
+    return R.Prefix(p_segs, p['p_store'], p['p_len'], p['ps_off'], p['ps_slot'], nz, p['ps_col'], p['ps_val'], widths)
 
 
 def shard_features(path, rows=None, F=None, head_only=False):
@@ -363,7 +418,7 @@ def shard_features(path, rows=None, F=None, head_only=False):
         meta = json.loads(str(z['meta']))
         sparse = _sparse_stored(z.files, meta, path)
         if sparse and not head_only and int(meta.get('x_version', 1)) >= X_VERSION_ROWS \
-                and _shard_has_rows({k: z[k] for k in ('t_ptr', 'ov_ptr')}):
+                and _shard_has_rows({k: z[k] for k in ('t_ptr', 'ov_ptr', 'p_store') if k in z.files}):
             raise ValueError(f'shard {path}: its rows have tail tokens / pointer overrides; the features alone would '
                              f'drop them (read_shard, or head_only=True; R10)')
         if sparse:
@@ -468,13 +523,14 @@ def convert_shard(src, dst, sparse=True, compress=None, threads=1):
                 x = z['x']
     meta = {k: v for k, v in meta0.items() if k not in ('x_format', 'x_version', 'x_cols', 'x_nnz')}
     v2 = was and int(meta0.get('x_version', 1)) >= X_VERSION_ROWS
+    vrows = int(meta0.get('x_version', 1)) if v2 else X_VERSION
     if v2 and not sparse:
         raise ValueError(f'convert_shard: {src} is a version 2 shard (tails / pointer overrides): never dense (R8)')
     if sparse:
         if not was:
             xs = SparseRows.from_dense(x, x.shape[1], threads=threads)
         c = {'x_ptr': xs.indptr, 'x_idx': xs.idx, 'x_val': xs.val, **rest}
-        meta.update(x_format=X_SPARSE, x_version=X_VERSION_ROWS if v2 else X_VERSION, x_cols=int(xs.F),
+        meta.update(x_format=X_SPARSE, x_version=vrows, x_cols=int(xs.F),
                     x_nnz=int(len(xs.val)))
     else:
         c = {'x': xs.dense(np.arange(xs.N)) if was else x, **rest}
@@ -746,7 +802,7 @@ def _load_part(path, N, idx, F, xdst=None, AW=0, sparse=False, xthreads=1, older
             raise ValueError(f'shard {path}: no pointer overrides stored, the network reads them (R9)')
         sel_rows = np.arange(N) if idx is None else idx
         if tail is not None:
-            out['tail'] = tail.take(sel_rows)
+            out['tail'] = tail.subset(sel_rows)
         if ov is not None:
             out['ov'] = ov.take(sel_rows)
     elif _shard_has_rows(p):
@@ -816,7 +872,7 @@ def _subset_part(part, idx, xs=True):
     out.update(opt_action=part['opt_action'][pos], pi=part['pi'][pos])
     for k in ('tail', 'ov'):                      # (variable-length rows: the rows' tails and overrides)
         if k in part:
-            out[k] = part[k].take(idx)
+            out[k] = part[k].subset(idx) if k == 'tail' else part[k].take(idx)
     if xs and 'xs' in part:
         out['xs'] = part['xs'].take(idx)
     return out
@@ -1249,16 +1305,30 @@ class Window:
             out['aux_mask'] = t(self.aux_mask[idx].astype(np.float32))
             if self.aux_tmask is not None:
                 out['aux_tmask'] = t(self.aux_tmask[idx].astype(np.float32))
-        tail = self.tail.take(idx) if self.tail is not None else None
-        ov = self.ov.take(idx) if self.ov is not None else None
-        if (tail is not None or ov is not None) and self.layout.get('placeholder'):
+        if (self.tail is not None or self.ov is not None) and self.layout.get('placeholder'):
             raise ValueError("Window.batch: the window knows its shards' tail segments only (use_layout(the network's "
                              "layout) first)")
+        ms = R.memory_segs(self.layout) if tokens is not None and self.tail is not None else []
+        if ms:
+            # (docs/az.md 88: a static forward takes the memory tokens apart - `forward_static`'s `mem`, sparse: a
+            # window's prefix stores read in place, never dense on the host -; the trunk's tail is 'tail' and 'full',
+            # and the overrides resolve against it)
+            pre = self.tail.pre if isinstance(self.tail, R.PTail) else None
+            if pre is not None and set(pre.segs.tolist()) <= set(ms):
+                tail, mem = self.tail.own.take(idx).split_memory(ms)
+                tail = R.as_dense(tail)
+                out['mem'] = R.memory_mem(mem, pre, idx, device)
+            else:
+                tail, mem = self.tail.take(idx).split_memory(ms)
+                out['mem'] = mem.memory_torch(device)
+        else:
+            tail = self.tail.take(idx) if self.tail is not None else None
+        ov = self.ov.take(idx) if self.ov is not None else None
         if tokens is None and ov is not None:
             tokens_p = (R.present_index(self.layout), None)     # (the head slots' presence, for `resolve` only)
         else:
             tokens_p = tokens
-        if tail is not None:
+        if tail is not None and (tail.NT or not ms):
             out['tail'] = tail.to_torch_flat(device) if flat_tail else tail.to_torch(device)
         if tokens_p is not None:
             pidx, step = tokens_p

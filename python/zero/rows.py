@@ -17,10 +17,27 @@ every consumer (batches, samples, shards, the window, the evaluator) instead of 
 
 Batch dicts and sample dicts name the CSR offsets `t_off` / `ov_off`; shards (format v2, zero/data.py) `t_ptr` /
 `ov_ptr`. A game without tail segments has none of these keys anywhere (every path of before).
+
+Prefix segments (docs/az.md 88; a game's `prefix_segs`, the layout's `"prefix": true` memory segments - a game's
+history): a seat's rows of one game hold the same prefix-segment tokens as its row before plus new ones, so sample
+dicts and shards (format v3) keep them once per seat's **store** and a row references the first tokens of each of its
+store's segment lists. The keys (`PREFIX_KEYS`): `p_segs` uint16 [K] (the prefix segments, in segment order; a
+shard's meta `p_segs` instead), `p_store` int32 [N] (the row's store, -1: none), `p_len` uint32 [N * K] (row-major:
+the tokens the row takes from the start of each segment list), `ps_off` int64 [S * K + 1] (store s, segment k's tokens
+are `ps_off[s * K + k]` .. `ps_off[s * K + k + 1]`), `ps_slot` uint32 [NS], `ps_nz` int64 [NS + 1] (each store token's
+non-zero floats - bits not 0, a -0.0 kept - in `ps_col` uint16 (the column) / `ps_val` (float32 in samples, float16
+in shards)). The `t_*` arrays then hold each row's other tokens; row r's full tail is its own tokens followed by, for
+each k, the first `p_len[r, k]` tokens of its store's list k densified to the segment's width. `Prefix` holds them;
+`PTail` (`own` Tail + `pre` Prefix) is a tail kept so (a window's), its `take` the full rows (dense); `Tail.from_arrays`
+of a dict with them gives the full rows too. Canonical stores (`Prefix.take`, what the driver and the native worker
+write): in the order of their first row, each list cut to the most any row takes. A v3 shard keeps the own tokens'
+floats sparse too (docs/az.md 88.2): `STail` (`off` / `seg` / `slot` as a Tail's, `nz` / `col` / `val` the non-zero
+floats), a window's `PTail.own`; its `dense` is the Tail.
 """
 import numpy as np
 
 TAIL_KEYS = ('t_seg', 't_slot', 't_val')
+PREFIX_KEYS = ('p_segs', 'p_store', 'p_len', 'ps_off', 'ps_slot', 'ps_nz', 'ps_col', 'ps_val')
 OV_KEYS = ('ov_opt', 'ov_tok')
 
 
@@ -110,10 +127,14 @@ class Tail:
         return self._vo
 
     @classmethod
-    def from_arrays(cls, d, widths, prefix='t_'):
+    def from_arrays(cls, d, widths, prefix='t_', full=True, p_segs=None):
         """From a batch / sample dict (`t_off`) or a shard (`t_ptr`), and the layout's tail widths ({seg: width}
-        or `layout_tails`)."""
-        return cls(_offsets(d, prefix), d[prefix + 'seg'], d[prefix + 'slot'], d[prefix + 'val'], widths)
+        or `layout_tails`). A dict with prefix stores (`p_store`, docs/az.md 88; `p_segs` from the dict or given):
+        the rows' full tails (`full`; False: the own tokens alone)."""
+        t = cls(_offsets(d, prefix), d[prefix + 'seg'], d[prefix + 'slot'], d[prefix + 'val'], widths)
+        if full and 'p_store' in d:
+            return PTail(t, Prefix.from_arrays(d, widths, p_segs)).take(np.arange(t.N))
+        return t
 
     @classmethod
     def empty(cls, n, widths, dtype=np.float32):
@@ -141,10 +162,14 @@ class Tail:
 
     @staticmethod
     def concat(parts):
-        """The rows of `parts` (Tails of one layout) in order."""
+        """The rows of `parts` (Tails of one layout) in order (a `PTail` among them: a PTail)."""
         parts = list(parts)
         if not parts:
             raise ValueError('Tail.concat: no parts')
+        if any(isinstance(p, PTail) for p in parts):
+            return PTail.concat(parts)
+        if any(isinstance(p, STail) for p in parts):
+            return STail.concat(parts)
         w0 = parts[0].widths
         if any(p.widths != w0 for p in parts):
             raise ValueError('Tail.concat: parts of different tail segments')
@@ -159,6 +184,42 @@ class Tail:
 
     def nbytes(self):
         return int(self.off.nbytes + self.seg.nbytes + self.slot.nbytes + self.val.nbytes)
+
+    def subset(self, rows):
+        """Rows `rows` kept as they are stored (a Tail: `take`; a `PTail`'s keeps its stores)."""
+        return self.take(rows)
+
+    def rows_with_seg(self, seg):
+        """bool [N]: the rows holding a token of segment `seg`."""
+        has = np.zeros(self.N, bool)
+        has[np.repeat(np.arange(self.N), self.counts())[self.seg == seg]] = True
+        return has
+
+    def sample_arrays(self):
+        """This tail as a sample dict's keys (`t_off`, `t_seg`, `t_slot`, `t_val`)."""
+        return {'t_off': self.off, 't_seg': self.seg, 't_slot': self.slot, 't_val': self.val}
+
+    def select(self, keep):
+        """The tokens where `keep` (bool [NT]) of the same rows, in order, as a new Tail."""
+        keep = np.asarray(keep, bool)
+        row = np.repeat(np.arange(self.N), self.counts())
+        cnt = np.bincount(row[keep], minlength=self.N)
+        toks = np.flatnonzero(keep)
+        vo = self.voff()
+        fl = _ranges(vo[toks], vo[toks + 1] - vo[toks]) if len(toks) else np.zeros(0, np.int64)
+        return Tail(np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)]), self.seg[toks], self.slot[toks],
+                    self.val[fl], self._src())
+
+    def split_memory(self, mem_segs):
+        """(the trunk's tail, the memory tail): the tokens of segments other than `mem_segs` (a layout's memory
+        segments, `memory_segs`), and theirs (docs/az.md 88: `TokenNet.forward_static` takes them apart)."""
+        ism = np.isin(self.seg.astype(np.int64), np.asarray(sorted(mem_segs), np.int64))
+        return self.select(~ism), self.select(ism)
+
+    def memory_torch(self, device, m_step=1):
+        """This tail (a batch's memory tokens) as `TokenNet.forward_static`'s `mem` (docs/az.md 88): `memory_mem`'s
+        sparse form."""
+        return memory_mem(self, None, None, device, m_step)
 
     def check(self):
         """Each row's tokens sorted by (seg, slot) without duplicates, slots past their segment's head (when the
@@ -218,6 +279,510 @@ class Tail:
 
     def __repr__(self):
         return f'Tail(N={self.N}, NT={self.NT}, segs={sorted(self.widths)})'
+
+
+class STail:
+    """Tail tokens of N rows with their floats sparse (a v3 shard's own tokens, docs/az.md 88.2): `off`, `seg`, `slot`
+    as a `Tail`'s, `nz` int64 [NT + 1] (token i's non-zero floats are `nz[i]` .. `nz[i + 1]`, bits not 0), `col` uint16
+    (the column in its token) and `val` float16 / float32 of them. `dense` gives the `Tail` (the dropped floats 0); a
+    window keeps a v3 shard's own tokens so and densifies the rows a batch takes."""
+    __slots__ = ('off', 'seg', 'slot', 'nz', 'col', 'val', 'widths', 'heads')
+
+    def __init__(self, off, seg, slot, nz, col, val, widths):
+        self.off = np.asarray(off, np.int64)
+        self.seg = np.asarray(seg, np.uint16)
+        self.slot = np.asarray(slot, np.uint32)
+        self.nz = np.asarray(nz, np.int64)
+        self.col = np.asarray(col, np.uint16)
+        self.val = np.asarray(val)
+        if self.val.dtype not in (np.float32, np.float16):
+            self.val = self.val.astype(np.float32)
+        self.widths, self.heads = _width_heads(widths)
+        if len(self.off) < 1 or self.off[0] != 0 or int(self.off[-1]) != len(self.seg) or len(self.slot) != len(self.seg):
+            raise ValueError(f'STail: offsets {self.off[:1]}..{self.off[-1:]} for {len(self.seg)} tokens / '
+                             f'{len(self.slot)} slots')
+        if np.any(np.diff(self.off) < 0):
+            raise ValueError('STail: offsets not ascending')
+        unknown = set(np.unique(self.seg).tolist()) - set(self.widths)
+        if unknown:
+            raise ValueError(f'STail: tokens of segments {sorted(unknown)}, not tail segments {sorted(self.widths)}')
+        if len(self.nz) != len(self.seg) + 1 or self.nz[0] != 0 or np.any(np.diff(self.nz) < 0) \
+                or int(self.nz[-1]) != len(self.col) or len(self.val) != len(self.col):
+            raise ValueError(f'STail: non-zero offsets of {len(self.nz)} entries for {len(self.seg)} tokens, '
+                             f'{len(self.col)} columns, {len(self.val)} values')
+        if len(self.col) and np.any(self.col.astype(np.int64) >= np.repeat(self.tok_width(), np.diff(self.nz))):
+            raise ValueError('STail: a column past its segment\'s width')
+
+    N = Tail.N
+    NT = Tail.NT
+    tok_width = Tail.tok_width
+    _src = Tail._src
+    counts = Tail.counts
+    rows_with_seg = Tail.rows_with_seg
+
+    @classmethod
+    def from_arrays(cls, d, widths):
+        """From a v3 shard's own tokens (`t_ptr`, `t_seg`, `t_slot`, `t_nnz` uint16: each token's count, `t_col`,
+        `t_val`)."""
+        nnz = np.asarray(d['t_nnz']).astype(np.int64)
+        return cls(_offsets(d, 't_'), d['t_seg'], d['t_slot'], np.concatenate([np.zeros(1, np.int64), np.cumsum(nnz)]),
+                   d['t_col'], d['t_val'], widths)
+
+    @classmethod
+    def of(cls, tail):
+        """A `Tail`'s floats kept sparse (bits not 0)."""
+        if isinstance(tail, STail):
+            return tail
+        keep = _nonzero_bits(tail.val)
+        ent = np.flatnonzero(keep)
+        vo = tail.voff()
+        tok = np.searchsorted(vo, ent, side='right') - 1
+        cnt = np.bincount(tok, minlength=tail.NT)
+        return cls(tail.off, tail.seg, tail.slot, np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)]),
+                   (ent - vo[tok]).astype(np.uint16), tail.val[ent], tail._src())
+
+    def shard_arrays(self):
+        """As a v3 shard's members (`t_ptr` .. `t_val`; `t_nnz` uint16: refused past 65,535 non-zeros a token)."""
+        cnt = np.diff(self.nz)
+        if len(cnt) and int(cnt.max()) > 0xffff:
+            raise ValueError(f'STail: a token of {int(cnt.max())} non-zero floats (a shard counts them in uint16)')
+        return {'t_ptr': self.off, 't_seg': self.seg, 't_slot': self.slot, 't_nnz': cnt.astype(np.uint16),
+                't_col': self.col, 't_val': self.val}
+
+    def take(self, rows):
+        """Rows `rows` (any order, repeats allowed) as a new STail."""
+        rows = np.asarray(rows, np.int64)
+        lo = self.off[rows]
+        lens = self.off[rows + 1] - lo
+        return self._tokens(_ranges(lo, lens), np.concatenate([np.zeros(1, np.int64), np.cumsum(lens)]))
+
+    def _tokens(self, toks, off):
+        nzs = self.nz[toks]
+        nzl = self.nz[toks + 1] - nzs
+        q = _ranges(nzs, nzl)
+        return STail(off, self.seg[toks], self.slot[toks], np.concatenate([np.zeros(1, np.int64), np.cumsum(nzl)]),
+                     self.col[q], self.val[q], self._src())
+
+    def select(self, keep):
+        """The tokens where `keep` (bool [NT]) of the same rows, in order, as a new STail."""
+        keep = np.asarray(keep, bool)
+        row = np.repeat(np.arange(self.N), self.counts())
+        cnt = np.bincount(row[keep], minlength=self.N)
+        return self._tokens(np.flatnonzero(keep), np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)]))
+
+    def split_memory(self, mem_segs):
+        """`Tail.split_memory`'s (trunk, memory), both STails."""
+        ism = np.isin(self.seg.astype(np.int64), np.asarray(sorted(mem_segs), np.int64))
+        return self.select(~ism), self.select(ism)
+
+    def subset(self, rows):
+        return self.take(rows)
+
+    def dense(self):
+        """The `Tail` (each token's floats at its width, the dropped ones 0)."""
+        w = self.tok_width()
+        vo = np.concatenate([np.zeros(1, np.int64), np.cumsum(w)])
+        val = np.zeros(int(vo[-1]), self.val.dtype)
+        if len(self.col):
+            val[np.repeat(vo[:-1], np.diff(self.nz)) + self.col.astype(np.int64)] = self.val
+        return Tail(self.off, self.seg, self.slot, val, self._src())
+
+    @staticmethod
+    def concat(parts):
+        """The rows of `parts` (STails, or Tails: made sparse) in order."""
+        parts = [STail.of(p) for p in parts]
+        w0 = parts[0].widths
+        if any(p.widths != w0 for p in parts):
+            raise ValueError('STail.concat: parts of different tail segments')
+        offs, nzs, tb, nb = [np.zeros(1, np.int64)], [np.zeros(1, np.int64)], 0, 0
+        for p in parts:
+            offs.append(p.off[1:] + tb)
+            nzs.append(p.nz[1:] + nb)
+            tb, nb = tb + p.NT, nb + len(p.col)
+        dt = np.result_type(*[p.val.dtype for p in parts])
+        return STail(np.concatenate(offs), np.concatenate([p.seg for p in parts]), np.concatenate([p.slot for p in parts]),
+                     np.concatenate(nzs), np.concatenate([p.col for p in parts]),
+                     np.concatenate([p.val.astype(dt, copy=False) for p in parts]), parts[0]._src())
+
+    def nbytes(self):
+        return int(sum(a.nbytes for a in (self.off, self.seg, self.slot, self.nz, self.col, self.val)))
+
+    def sample_arrays(self):
+        return self.dense().sample_arrays()
+
+    def check(self):
+        self.dense().check()
+
+    def __repr__(self):
+        return f'STail(N={self.N}, NT={self.NT}, nnz={len(self.col)}, segs={sorted(self.widths)})'
+
+
+def as_dense(t):
+    """A `Tail` of `t` (a Tail as it is, an STail densified)."""
+    return t.dense() if isinstance(t, STail) else t
+
+
+def _nonzero_bits(v):
+    """bool: the floats of `v` (float16 / float32) whose bits are not 0 (a -0.0 counts)."""
+    v = np.ascontiguousarray(v)
+    return v.view(np.uint16 if v.dtype == np.float16 else np.uint32) != 0
+
+
+class Prefix:
+    """The prefix-segment tokens of N rows by reference to stores (module docstring; docs/az.md 88): `segs` int64 [K],
+    `store` int32 [N], `plen` int64 [N, K], `off` int64 [S * K + 1], `slot` uint32 [NS], `nz` int64 [NS + 1], `col`
+    uint16 [NNZ], `val` float32 / float16 [NNZ], `width` int64 [K] (each prefix segment's width)."""
+    __slots__ = ('segs', 'store', 'plen', 'off', 'slot', 'nz', 'col', 'val', 'width')
+
+    def __init__(self, segs, store, plen, off, slot, nz, col, val, widths):
+        self.segs = np.asarray(segs, np.int64).reshape(-1)
+        K = len(self.segs)
+        self.store = np.asarray(store, np.int32).reshape(-1)
+        N = len(self.store)
+        self.plen = np.asarray(plen).astype(np.int64, copy=False).reshape(N, K)
+        self.off = np.asarray(off, np.int64)
+        self.slot = np.asarray(slot, np.uint32)
+        self.nz = np.asarray(nz, np.int64)
+        self.col = np.asarray(col, np.uint16)
+        self.val = np.asarray(val)
+        if self.val.dtype not in (np.float32, np.float16):
+            self.val = self.val.astype(np.float32)
+        if widths is None:                          # (unknown widths: concatenation, cutting; never densified)
+            w = {int(sg): -1 for sg in self.segs}
+        else:
+            w, _ = _width_heads(widths)
+        if not K or any(int(sg) not in w for sg in self.segs):
+            raise ValueError(f'Prefix: prefix segments {self.segs.tolist()}, tail segments {sorted(w)}')
+        self.width = np.asarray([w[int(sg)] for sg in self.segs], np.int64)
+        if len(self.off) < 1 or (len(self.off) - 1) % K or self.off[0] != 0 or np.any(np.diff(self.off) < 0) \
+                or int(self.off[-1]) != len(self.slot):
+            raise ValueError(f'Prefix: list offsets of {len(self.off)} entries for {K} segments, {len(self.slot)} tokens')
+        if len(self.nz) != len(self.slot) + 1 or self.nz[0] != 0 or np.any(np.diff(self.nz) < 0) \
+                or int(self.nz[-1]) != len(self.col) or len(self.val) != len(self.col):
+            raise ValueError(f'Prefix: non-zero offsets of {len(self.nz)} entries for {len(self.slot)} tokens, '
+                             f'{len(self.col)} columns, {len(self.val)} values')
+        S = self.S
+        if N and (self.store.min() < -1 or self.store.max() >= S):
+            raise ValueError(f'Prefix: a row of store {int(self.store.max())}, {S} stores')
+        if np.any(self.plen < 0):
+            raise ValueError('Prefix: negative lengths')
+        ref = self.store >= 0
+        if np.any(self.plen[~ref]):
+            raise ValueError('Prefix: a row without a store takes tokens')
+        if ref.any():
+            st = self.store[ref].astype(np.int64)
+            have = np.diff(self.off)[(st[:, None] * K + np.arange(K))]
+            if np.any(self.plen[ref] > have):
+                raise ValueError('Prefix: a row takes more tokens than its store holds')
+        if len(self.col) and widths is not None:
+            tokw = self._tok_width()
+            if np.any(self.col.astype(np.int64) >= np.repeat(tokw, np.diff(self.nz))):
+                raise ValueError('Prefix: a column past its segment\'s width')
+
+    @property
+    def N(self):
+        return len(self.store)
+
+    @property
+    def K(self):
+        return len(self.segs)
+
+    @property
+    def S(self):
+        return (len(self.off) - 1) // self.K
+
+    @property
+    def NS(self):
+        return len(self.slot)
+
+    def _tok_k(self):
+        """Each store token's segment k (int64 [NS])."""
+        return np.repeat(np.tile(np.arange(self.K), self.S), np.diff(self.off))
+
+    def _tok_width(self):
+        return self.width[self._tok_k()]
+
+    @classmethod
+    def from_arrays(cls, d, widths, p_segs=None):
+        """From a sample dict's or a shard's keys (`p_segs` from the dict, else given: a shard's meta)."""
+        segs = d['p_segs'] if 'p_segs' in d else p_segs
+        if segs is None:
+            raise ValueError('Prefix.from_arrays: no p_segs')
+        return cls(segs, d['p_store'], d['p_len'], d['ps_off'], d['ps_slot'], d['ps_nz'], d['ps_col'], d['ps_val'],
+                   widths)
+
+    @classmethod
+    def empty(cls, n, segs, widths, dtype=np.float32):
+        """N rows without a prefix token (no store)."""
+        K = len(segs)
+        return cls(segs, np.full(int(n), -1, np.int32), np.zeros((int(n), K), np.int64), np.zeros(1, np.int64),
+                   np.zeros(0, np.uint32), np.zeros(1, np.int64), np.zeros(0, np.uint16), np.zeros(0, dtype), widths)
+
+    def arrays(self, with_segs=True):
+        """As a sample dict's / shard's keys (`PREFIX_KEYS`; `with_segs` False: without `p_segs`, a shard's)."""
+        out = {'p_segs': self.segs.astype(np.uint16)} if with_segs else {}
+        out.update(p_store=self.store, p_len=self.plen.astype(np.uint32).reshape(-1), ps_off=self.off,
+                   ps_slot=self.slot, ps_nz=self.nz, ps_col=self.col, ps_val=self.val)
+        return out
+
+    def counts(self):
+        """Prefix tokens per row (int64 [N])."""
+        return self.plen.sum(1)
+
+    def nbytes(self):
+        return int(sum(a.nbytes for a in (self.store, self.plen, self.off, self.slot, self.nz, self.col, self.val)))
+
+    def toks(self, rows):
+        """The prefix tokens of rows `rows` in tail order -> (i int64 [NP]: the row's index in `rows`, k int64: its
+        segment's, t int64: the store token) - rows in `rows`' order, each row's k ascending, each list in order."""
+        rows = np.asarray(rows, np.int64)
+        K = self.K
+        st = self.store[rows].astype(np.int64)
+        lens = np.where((st >= 0)[:, None], self.plen[rows], 0)
+        starts = self.off[np.maximum(st, 0)[:, None] * K + np.arange(K)]
+        flat = lens.reshape(-1)
+        t = _ranges(starts.reshape(-1), flat)
+        i = np.repeat(np.repeat(np.arange(len(rows), dtype=np.int64), K), flat)
+        k = np.repeat(np.tile(np.arange(K, dtype=np.int64), len(rows)), flat)
+        return i, k, t
+
+    def take(self, rows):
+        """Rows `rows` (any order, repeats allowed) as a new Prefix with canonical stores: those the rows reference in
+        the order of their first row, each list cut to the most any of the rows takes (the stores' values copied)."""
+        rows = np.asarray(rows, np.int64)
+        K = self.K
+        st = self.store[rows].astype(np.int64)
+        plen = self.plen[rows]
+        ref = st >= 0
+        u, first = np.unique(st[ref], return_index=True)
+        order = u[np.argsort(first, kind='stable')]
+        remap = np.full(max(self.S, 1), -1, np.int64)
+        remap[order] = np.arange(len(order))
+        L = np.zeros((len(order), K), np.int64)
+        if ref.any():
+            np.maximum.at(L, remap[st[ref]], plen[ref])
+        starts = self.off[order[:, None] * K + np.arange(K)] if len(order) else np.zeros((0, K), np.int64)
+        tok = _ranges(starts.reshape(-1), L.reshape(-1))
+        nzs = self.nz[tok]
+        nzl = self.nz[tok + 1] - nzs
+        q = _ranges(nzs, nzl)
+        return Prefix(self.segs, np.where(ref, remap[np.maximum(st, 0)], -1).astype(np.int32), plen,
+                      np.concatenate([np.zeros(1, np.int64), np.cumsum(L.reshape(-1))]), self.slot[tok],
+                      np.concatenate([np.zeros(1, np.int64), np.cumsum(nzl)]), self.col[q], self.val[q],
+                      self._widths())
+
+    def _widths(self):
+        return None if np.any(self.width < 0) else {int(s): int(w) for s, w in zip(self.segs, self.width)}
+
+    def cast(self, dtype):
+        """The values as `dtype` (float16 for a shard), those whose bits are then 0 dropped (the dense rows of the
+        cast, bit for bit)."""
+        v = self.val.astype(dtype)
+        keep = _nonzero_bits(v)
+        if keep.all():
+            return Prefix(self.segs, self.store, self.plen, self.off, self.slot, self.nz, self.col, v, self._widths())
+        tok = np.repeat(np.arange(self.NS), np.diff(self.nz))
+        cnt = np.bincount(tok[keep], minlength=self.NS)
+        return Prefix(self.segs, self.store, self.plen, self.off, self.slot,
+                      np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)]), self.col[keep], v[keep], self._widths())
+
+    @staticmethod
+    def concat(parts):
+        """The rows of `parts` (Prefixes of the same segments) in order, their stores one after the other."""
+        parts = list(parts)
+        segs = parts[0].segs
+        if any(not np.array_equal(p.segs, segs) for p in parts):
+            raise ValueError(f'Prefix.concat: parts of different prefix segments {[p.segs.tolist() for p in parts]}')
+        sb = tb = nb = 0
+        store, off, nz = [], [np.zeros(1, np.int64)], [np.zeros(1, np.int64)]
+        for p in parts:
+            store.append(np.where(p.store >= 0, p.store.astype(np.int64) + sb, -1))
+            off.append(p.off[1:] + tb)
+            nz.append(p.nz[1:] + nb)
+            sb, tb, nb = sb + p.S, tb + p.NS, nb + len(p.col)
+        dt = np.result_type(*[p.val.dtype for p in parts])
+        known = [p._widths() for p in parts if p._widths() is not None]
+        return Prefix(segs, np.concatenate(store).astype(np.int32), np.concatenate([p.plen for p in parts]),
+                      np.concatenate(off), np.concatenate([p.slot for p in parts]), np.concatenate(nz),
+                      np.concatenate([p.col for p in parts]), np.concatenate([p.val.astype(dt, copy=False) for p in parts]),
+                      known[0] if known else None)
+
+    def __repr__(self):
+        return f'Prefix(N={self.N}, K={self.K}, S={self.S}, NS={self.NS}, nnz={len(self.col)})'
+
+
+class PTail:
+    """A tail whose prefix-segment tokens are kept in stores (module docstring; docs/az.md 88): `own` (a Tail of each
+    row's other tokens) and `pre` (a Prefix of the same rows). `take` gives the full rows (a dense Tail, the rows the
+    game wrote); `subset` keeps the stores."""
+    __slots__ = ('own', 'pre')
+
+    def __init__(self, own, pre):
+        if own.N != pre.N:
+            raise ValueError(f'PTail: {own.N} rows of own tokens, {pre.N} of prefix tokens')
+        # (a row with a store keeps every prefix token there; one without - a dict made without stores - may hold them)
+        bad = np.isin(own.seg.astype(np.int64), pre.segs)
+        if bad.any() and np.any(pre.store[np.repeat(np.arange(own.N), own.counts())[bad]] >= 0):
+            raise ValueError('PTail: a row with a store holds prefix tokens of its own')
+        self.own, self.pre = own, pre
+
+    @property
+    def N(self):
+        return self.own.N
+
+    @property
+    def NT(self):
+        return int(self.own.NT + self.pre.plen.sum())
+
+    @property
+    def widths(self):
+        return self.own.widths
+
+    @property
+    def heads(self):
+        return self.own.heads
+
+    def _src(self):
+        return self.own._src()
+
+    def counts(self):
+        return self.own.counts() + self.pre.counts()
+
+    def nbytes(self):
+        return self.own.nbytes() + self.pre.nbytes()
+
+    def take(self, rows):
+        """Rows `rows`' full tails as a dense Tail (each row's own tokens, then its prefix tokens)."""
+        return dense_rows(self.own.take(rows), self.pre, rows)
+
+    def subset(self, rows):
+        return PTail(self.own.take(rows), self.pre.take(rows))
+
+    def dense(self):
+        return self.take(np.arange(self.N))
+
+    def rows_with_seg(self, seg):
+        k = np.flatnonzero(self.pre.segs == int(seg))
+        if not len(k):
+            return self.own.rows_with_seg(seg)
+        st = self.pre.store
+        return (st >= 0) & (self.pre.plen[:, int(k[0])] > 0)
+
+    def sample_arrays(self):
+        """As a sample dict's keys: the own tokens' `t_*` and the stores' `PREFIX_KEYS`."""
+        return {**self.own.sample_arrays(), **self.pre.arrays()}
+
+    def check(self):
+        self.take(np.arange(self.N)).check()
+
+    @staticmethod
+    def concat(parts):
+        """The rows of `parts` (PTails, or Tails: rows without stores) in order."""
+        parts = list(parts)
+        pt = [p for p in parts if isinstance(p, PTail)]
+        segs = pt[0].pre.segs
+        dt = np.result_type(*[p.pre.val.dtype for p in pt])
+        pres = [p.pre if isinstance(p, PTail) else Prefix.empty(p.N, segs, pt[0].pre._widths(), dt) for p in parts]
+        return PTail(Tail.concat([p.own if isinstance(p, PTail) else p for p in parts]), Prefix.concat(pres))
+
+    def __repr__(self):
+        return f'PTail(N={self.N}, own={self.own!r}, pre={self.pre!r})'
+
+
+def dense_rows(own, pre, rows):
+    """The full tails (a dense Tail) of rows `rows` of a Prefix `pre`, with `own` (a Tail of those rows in that order:
+    their own tokens): each row's own tokens, then its prefix tokens densified (the dtype of both values)."""
+    own = as_dense(own)
+    rows = np.asarray(rows, np.int64)
+    B = len(rows)
+    i, k, t = pre.toks(rows)
+    a = own.counts()
+    p = np.bincount(i, minlength=B).astype(np.int64)
+    cnt = a + p
+    off = np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)])
+    NT = int(off[-1])
+    own_row = np.repeat(np.arange(B, dtype=np.int64), a)
+    own_pos = off[own_row] + (np.arange(own.NT, dtype=np.int64) - own.off[own_row])
+    pfirst = np.concatenate([np.zeros(1, np.int64), np.cumsum(p)])
+    pre_pos = off[i] + a[i] + (np.arange(len(t), dtype=np.int64) - pfirst[i])
+    seg = np.zeros(NT, np.uint16)
+    slot = np.zeros(NT, np.uint32)
+    width = np.zeros(NT, np.int64)
+    seg[own_pos], slot[own_pos], width[own_pos] = own.seg, own.slot, own.tok_width()
+    seg[pre_pos], slot[pre_pos], width[pre_pos] = pre.segs[k], pre.slot[t], pre.width[k]
+    vo = np.concatenate([np.zeros(1, np.int64), np.cumsum(width)])
+    val = np.zeros(int(vo[-1]), np.result_type(own.val.dtype, pre.val.dtype))
+    if own.NT:
+        ow = own.tok_width()
+        val[_ranges(vo[own_pos], ow)] = own.val
+    if len(t):
+        nzs = pre.nz[t]
+        nzl = pre.nz[t + 1] - nzs
+        q = _ranges(nzs, nzl)
+        val[np.repeat(vo[pre_pos], nzl) + pre.col[q].astype(np.int64)] = pre.val[q]
+    return Tail(off, seg, slot, val, own._src())
+
+
+def memory_mem(own, pre, rows, device, m_step=1):
+    """`TokenNet.forward_static`'s `mem` (docs/az.md 88) of a batch's memory tokens, sparse - no dense memory on the
+    host: `own` (a Tail of the B rows: their memory tokens kept as rows, e.g. `Tail.split_memory`'s) and, with a
+    Prefix `pre`, rows `rows` of it (the rows' prefix tokens, after each row's own). -> {'row', 'seg', 'slot' int64
+    [NM] (the NM tokens: rows ascending, each row's in tail order), 'nz_tok', 'nz_col' int64 [NNZ], 'nz_val' float32
+    [NNZ] (the tokens' non-zero floats: token, column, value - a -0.0 kept), 'full' int64 [B, M] (row b's i-th token's
+    index, -1 after; M the longest row's count rounded up to `m_step`)} as tensors on `device`. The dense values:
+    `zeros(NM, Wt).index_put_((nz_tok, nz_col), nz_val)`, `Tail.padded`'s bit for bit."""
+    import torch
+    B = own.N
+    a = own.counts()
+    if pre is not None:
+        i, k, t = pre.toks(rows)
+        p = np.bincount(i, minlength=B).astype(np.int64)
+    else:
+        i = k = t = np.zeros(0, np.int64)
+        p = np.zeros(B, np.int64)
+    cnt = a + p
+    first = np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)])
+    NM = int(first[-1])
+    own_row = np.repeat(np.arange(B, dtype=np.int64), a)
+    own_pos = first[own_row] + (np.arange(own.NT, dtype=np.int64) - own.off[own_row])
+    row = np.zeros(NM, np.int64)
+    seg = np.zeros(NM, np.int64)
+    slot = np.zeros(NM, np.int64)
+    row[own_pos], seg[own_pos], slot[own_pos] = own_row, own.seg, own.slot
+    nt, nc, nv = [], [], []
+    if isinstance(own, STail) and own.NT:
+        nzl = np.diff(own.nz)
+        nt.append(np.repeat(own_pos, nzl))
+        nc.append(own.col.astype(np.int64))
+        nv.append(own.val.astype(np.float32))
+    elif own.NT:
+        nzm = _nonzero_bits(own.val)
+        ent = np.flatnonzero(nzm)
+        vo = own.voff()
+        tok = np.searchsorted(vo, ent, side='right') - 1
+        nt.append(own_pos[tok])
+        nc.append(ent - vo[tok])
+        nv.append(own.val[ent].astype(np.float32))
+    if len(t):
+        pfirst = np.concatenate([np.zeros(1, np.int64), np.cumsum(p)])
+        pre_pos = first[i] + a[i] + (np.arange(len(t), dtype=np.int64) - pfirst[i])
+        row[pre_pos], seg[pre_pos], slot[pre_pos] = i, pre.segs[k], pre.slot[t]
+        nzs = pre.nz[t]
+        nzl = pre.nz[t + 1] - nzs
+        q = _ranges(nzs, nzl)
+        nt.append(np.repeat(pre_pos, nzl))
+        nc.append(pre.col[q].astype(np.int64))
+        nv.append(pre.val[q].astype(np.float32))
+    cat = lambda xs, dt: np.concatenate(xs).astype(dt, copy=False) if xs else np.zeros(0, dt)
+    M = -(-int(cnt.max(initial=0)) // m_step) * m_step
+    full = np.full((B, M), -1, np.int64)
+    if NM:
+        rr = np.repeat(np.arange(B), cnt)
+        j = np.arange(NM, dtype=np.int64)
+        full[rr, j - first[rr]] = j
+    tt = lambda x: torch.from_numpy(np.ascontiguousarray(x)).to(device)
+    return {'row': tt(row), 'seg': tt(seg), 'slot': tt(slot), 'nz_tok': tt(cat(nt, np.int64)),
+            'nz_col': tt(cat(nc, np.int64)), 'nz_val': tt(cat(nv, np.float32)), 'full': tt(full)}
 
 
 def expand_tail(b, wt):
@@ -304,6 +869,16 @@ def layout_tails(lay):
         if s.get('tail'):
             out[i] = (int(s['width']), int(s.get('count') or 0), len(out))
     return out
+
+
+def prefix_segs(lay):
+    """A layout's prefix segments' indexes (docs/az.md 88: memory segments a seat's rows hold append-only)."""
+    return [i for i, s in enumerate(lay.get('segments', [])) if s.get('prefix')]
+
+
+def memory_segs(lay):
+    """A layout's memory segments' indexes (docs/az.md 88: tail-only segments the blocks read by cross-attention)."""
+    return [i for i, s in enumerate(lay.get('segments', [])) if s.get('memory')]
 
 
 def tail_segs(lay):
@@ -449,9 +1024,9 @@ def token_full(P_head, tail_counts, n_tok, t_step):
 
 
 def forward_kw(b):
-    """A training batch's variable-length row inputs for the network (`Window.batch`): {'tail', 'ov'} as made, {} for
-    a batch without (the forward's call of before)."""
-    return {k: b[k] for k in ('tail', 'ov') if k in b}
+    """A training batch's variable-length row inputs for the network (`Window.batch`): {'tail', 'ov', 'mem'} as made,
+    {} for a batch without (the forward's call of before)."""
+    return {k: b[k] for k in ('tail', 'ov', 'mem') if k in b}
 
 
 def eval_kw(tail, ov):
@@ -481,6 +1056,8 @@ def shard_layout(meta):
     segs = [{'name': f'?{i}', 'count': 0, 'width': 1, 'placeholder': True} for i in range(n)]
     for s, name, w, h in t:
         segs[int(s)] = {'name': name, 'count': int(h), 'width': int(w), 'tail': True}
+    for s in (meta or {}).get('p_segs') or []:          # (format v3's prefix segments: memory segments, docs/az.md 88)
+        segs[int(s)].update(memory=True, prefix=True)
     out = {'segments': segs, 'placeholder': True}
     if (meta or {}).get('option_pointers'):
         out['option_pointers'] = True
