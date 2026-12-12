@@ -813,7 +813,7 @@ pub fn expect_of(meta: &[(String, String)], path: &Path, games: &[crate::GameEnt
             tails.push((a[0].as_u64().unwrap_or(0) as u16, a[1].as_str().unwrap_or_default().to_string(), a[2].as_u64().unwrap_or(0) as usize, a[3].as_u64().unwrap_or(0) as usize));
         }
     }
-    let mut want = Expect { game: get("game").unwrap_or_default(), features: num("features")?, actions: num("actions")?, aux_width: num("aux_width")?, belief: false, tails, option_pointers: get("option_pointers").as_deref() == Some("true"), layout: get("game_layout").and_then(|l| l.parse().ok()), before_of: None };
+    let mut want = Expect { game: get("game").unwrap_or_default(), features: num("features")?, actions: num("actions")?, aux_width: num("aux_width")?, belief: false, tails, option_pointers: get("option_pointers").as_deref() == Some("true"), layout: get("game_layout").and_then(|l| l.parse().ok()), before_of: None, revision_of: None };
     // (an unreadable layout record resolves nothing: `check_graph` refuses it)
     let layout = match get("game_layout") {
         None => Some(None),
@@ -823,6 +823,7 @@ pub fn expect_of(meta: &[(String, String)], path: &Path, games: &[crate::GameEnt
         want.game = e.name.to_string();
         want.layout = e.layout;
         want.before_of = e.before_of.map(String::from);
+        want.revision_of = e.revision_of.map(|(n, r)| (n.to_string(), r));
     }
     Ok(want)
 }

@@ -158,13 +158,17 @@ class GamePackage:
                     when self-play names no farm pool and no `selfplay_local_reason` is given: with a build, a first
                     start is refused (exit 78) and a resumed run warns. An exception counts as none (logged).
                     Default none: never asked
-    game_aliases    {name: {'layout': rev, 'before': game}} (docs/az.md 73): a game NAME whose meaning changed - the
+    game_aliases    {name: {'layout': rev, 'before': game[, 'revisions': {rev: game}]}} (docs/az.md 73, 73.3): a game NAME
+                    whose meaning changed - the
                     game `name` is its layout revision `rev` from now on, and a record that names `name` without a
                     layout record (a run config, a checkpoint's network config, a graph's metadata, a shard's or a
                     records file's header, a farm job's settings, an evaluation record written before the change) is
                     the game `before` (MTG Zero: {'mtg': {'layout': 8, 'before': 'mtg_v7'}}). Every game name in a
                     process is the resolved one (`resolve_game`); what is written names it with its `game_layout`
-                    (`layout_stamp`). Default none: every name means what it always meant
+                    (`layout_stamp`). `revisions` (73.3): the name's older layout revisions, each the registered game it
+                    is now (MTG Zero: {'mtg': {'layout': 9, 'before': 'mtg_v7', 'revisions': {8: 'mtg_v8'}}}): a record
+                    naming `name` with such a layout record is that game. Default none: every name means what it
+                    always meant
     row_selectors   game -> fn(select, shard, ctx) -> numpy bool [rows], or 'module:attr' (docs/az.md 77): a
                     multi-source distillation's row selector (`zero.distill.select_rows`): which rows of shard
                     `shard` (a path) the selector `select` (a non-empty dict of the game's own keys, e.g. MTG
@@ -238,15 +242,27 @@ class GamePackage:
         self.h2h_backend = h2h_backend
         self.farm_build = farm_build
         self.game_aliases = {}
+        def _rev_ok(r):
+            return isinstance(r, int) and not isinstance(r, bool) and r >= 1
         for g, a in (game_aliases or {}).items():
             rev, before = (a or {}).get('layout'), (a or {}).get('before')
-            if not isinstance(rev, int) or isinstance(rev, bool) or rev < 1 or set(a) != {'layout', 'before'}:
+            if not _rev_ok(rev) or not {'layout', 'before'} <= set(a) <= {'layout', 'before', 'revisions'}:
                 raise ValueError(f'{name}: game_aliases of {g!r}: {a!r} is not {{"layout": <an integer >= 1>, '
-                                 f'"before": <a game>}}')
+                                 f'"before": <a game>[, "revisions": {{<an integer >= 1>: <a game>}}]}}')
             if not isinstance(before, str) or not before or before == g or before in (game_aliases or {}):
                 raise ValueError(f'{name}: game_aliases of {g!r}: before {before!r} is not another game (nor an '
                                  f'aliased name)')
+            revs = a.get('revisions', {})
+            # (docs/az.md 73.3: older revisions, each a game of its own - neither the name, its before, another
+            # revision's, nor an aliased name)
+            if not isinstance(revs, dict) or any(not _rev_ok(r) or r == rev or not isinstance(o, str) or not o
+                                                 or o in (g, before) or o in (game_aliases or {})
+                                                 for r, o in revs.items()) or len(set(revs.values())) != len(revs):
+                raise ValueError(f'{name}: game_aliases of {g!r}: revisions {revs!r} is not {{<an older layout '
+                                 f'revision>: <another game>}}')
             self.game_aliases[g] = {'layout': rev, 'before': before}
+            if revs:
+                self.game_aliases[g]['revisions'] = dict(revs)
         self.row_selectors = dict(row_selectors or {})
         self.id_games = dict(id_games or {})
         self.spec_assets = dict(spec_assets or {})
@@ -467,6 +483,8 @@ class GamePackage:
             return name
         if layout is None:
             return a['before']
+        if layout in a.get('revisions', {}):
+            return a['revisions'][layout]
         if layout != a['layout']:
             raise GameAliasError(f'{at}game {name!r} with game_layout {layout}: this build plays {name!r} as layout '
                                  f'{a["layout"]} (and {name!r} without a layout record as {a["before"]!r}; docs/az.md 73)')

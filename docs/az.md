@@ -9935,6 +9935,28 @@ Python read the game unresolved). End to end: MTG Zero's farm gates on
 copies of the release's reference config and checkpoint with the release's worker - gate 2 fails before (exit 78,
 `'mtg_v7' -> 'mtg'`) and passes after (8 games, 534 rows, 200 batches identical), gate 3 passes on both (`mtg_v7`).
 
+### 73.3 Older revisions of an aliased name (`game_aliases` `revisions`, `GameEntry::revision_of`; MTG Zero's layout v9, 2026-12-11)
+
+**Why.** An aliased name can change meaning again. MTG Zero's `mtg` is layout 8 since 73, and from its layout v9 (the
+game history) `mtg` is layout 9. Every run, checkpoint, shard, graph and farm job made since 73 names `mtg` with
+`game_layout` 8, and that must still be layout 8. The rule of 73 had one old game per name (`before`, the name with
+no layout record), so any other layout record was refused.
+
+**What it does.** `game_aliases={'mtg': {'layout': 9, 'before': 'mtg_v7', 'revisions': {8: 'mtg_v8'}}}`: a record
+naming `mtg` with `game_layout` 8 is the registered game `mtg_v8` (`resolve_game`). That game is a name that never
+changed: it is written as `mtg_v8` with no layout record (`layout_stamp` {}), and it reads back as itself. The table
+is checked: each revision is an integer >= 1 other than the current one, and each game is non-empty and none of the
+name, its `before`, another revision's game or an aliased name. The worker gets the same rule:
+`GameEntry::of::<G8>("mtg_v8").revision_of("mtg", 8)`. `resolve_game` gives that entry for `mtg` with layout 8, and
+`Expect::game_problem` accepts a graph named `mtg` with layout 8 for a job of that entry (a graph exported before
+the change). `expect_of` (73.1) takes the entry's `revision_of` too.
+
+**Off by default.** Nothing changes for a table without `revisions`. Every alias of before is accepted as it was.
+
+**Tests.** `tests/test_game_alias.py::test_older_revisions` (the stand-in: `toy_match` layout 2, layout 1 =
+`toy_team`): the rule, the stamps, read-back and bad tables. The worker's `an_aliased_name_resolves_by_its_layout_record`
+and `a_graph_is_the_jobs_game_by_name_and_layout_record` gain the revision cases.
+
 ## 74. The fast graph's blocks of zeros as Pads (`ZeroOnnx2Fast.PAD_ZEROS`; no setting; zero-farm's CUDA PCs, 2026-11-22)
 
 **Why.** On a farm PC's NVIDIA GPU (the farm's CUDA pack, ONNX Runtime 1.24.4) the fast fp16 graph's call is bound by

@@ -67,11 +67,14 @@ pub struct GameEntry {
     /// This entry is the game an aliased name meant before its change (`before_of` = that name): settings or a graph
     /// naming that name without a `game_layout` play this entry. None: no name's old game.
     pub before_of: Option<&'static str>,
+    /// This entry is an older layout revision of an aliased name (`revision_of` = (that name, its revision); docs/az.md
+    /// 73.3): settings or a graph naming that name with that `game_layout` play this entry. None: no name's revision.
+    pub revision_of: Option<(&'static str, u32)>,
 }
 
 impl GameEntry {
     pub const fn of<G: SearchGame>(name: &'static str) -> GameEntry {
-        GameEntry { name, new_driver: boxed_driver::<G>, info: game_info::<G>, libm_replay: libm_replay_of::<G>, layout: None, before_of: None }
+        GameEntry { name, new_driver: boxed_driver::<G>, info: game_info::<G>, libm_replay: libm_replay_of::<G>, layout: None, before_of: None, revision_of: None }
     }
 
     /// This entry as layout revision `rev` of its (aliased) name (docs/az.md 73).
@@ -83,6 +86,12 @@ impl GameEntry {
     /// This entry as the game the name `name` meant before its layout revision (docs/az.md 73).
     pub const fn before_of(mut self, name: &'static str) -> GameEntry {
         self.before_of = Some(name);
+        self
+    }
+
+    /// This entry as the older layout revision `rev` of the aliased name `name` (docs/az.md 73.3).
+    pub const fn revision_of(mut self, name: &'static str, rev: u32) -> GameEntry {
+        self.revision_of = Some((name, rev));
         self
     }
 
@@ -99,6 +108,12 @@ impl GameEntry {
 /// entry `before_of` it, with its revision the entry itself; another revision, or a layout record of a name that never
 /// changed, is refused - a layout is never guessed.
 pub fn resolve_game<'a>(games: &'a [GameEntry], name: &str, layout: Option<u64>) -> Result<&'a GameEntry, String> {
+    // (an older revision of an aliased name, docs/az.md 73.3: the entry registered as that revision)
+    if let Some(l) = layout {
+        if let Some(e) = games.iter().find(|e| e.revision_of.is_some_and(|(n, r)| n == name && u64::from(r) == l)) {
+            return Ok(e);
+        }
+    }
     let names = || games.iter().map(|g| match g.layout { Some(r) => format!("{} (layout {r})", g.name), None => g.name.to_string() }).collect::<Vec<_>>();
     match (games.iter().find(|g| g.name == name), layout) {
         (Some(g), Some(l)) if g.layout.map(u64::from) == Some(l) => Ok(g),
@@ -231,6 +246,14 @@ mod tests {
         assert!(resolve_game(GAMES, "other", Some(1)).is_err());
         assert!(resolve_game(GAMES, "nope", None).is_err());
         // a build that registers only the old game still plays the name without a layout record
+        // an older revision of the name (docs/az.md 73.3)
+        static REV: &[GameEntry] = &[GameEntry::of::<ToyGame>("toy").layout(3), GameEntry::of::<ToyGame>("toy_v2").revision_of("toy", 2), GameEntry::of::<ToyGame>("toy_old").before_of("toy")];
+        assert_eq!(resolve_game(REV, "toy", Some(3)).unwrap().name, "toy");
+        assert_eq!(resolve_game(REV, "toy", Some(2)).unwrap().name, "toy_v2");
+        assert_eq!(resolve_game(REV, "toy", None).unwrap().name, "toy_old");
+        assert_eq!(resolve_game(REV, "toy_v2", None).unwrap().name, "toy_v2");
+        assert!(resolve_game(REV, "toy", Some(1)).err().unwrap().contains("as layout 3"));
+        assert!(resolve_game(REV, "toy_v2", Some(2)).is_err());
         static OLD: &[GameEntry] = &[GameEntry::of::<ToyGame>("toy_old").before_of("toy")];
         assert_eq!(resolve_game(OLD, "toy", None).unwrap().name, "toy_old");
         assert!(resolve_game(OLD, "toy", Some(2)).is_err());
@@ -256,5 +279,11 @@ mod tests {
         let plain = eval::Expect::of_entry(&GAMES[2], false);
         assert!(plain.game_problem(Some("other"), None).is_none());
         assert!(plain.game_problem(Some("other"), Some("1")).is_some());
+        // an older revision (docs/az.md 73.3): a graph `toy` layout 2 exported before the next revision is its game's
+        let rev = eval::Expect::of_entry(&GameEntry::of::<ToyGame>("toy_v2").revision_of("toy", 2), false);
+        assert!(rev.game_problem(Some("toy"), Some("2")).is_none());
+        assert!(rev.game_problem(Some("toy_v2"), None).is_none());
+        assert!(rev.game_problem(Some("toy"), Some("3")).is_some());
+        assert!(rev.game_problem(Some("toy"), None).is_some());
     }
 }

@@ -51,6 +51,28 @@ def test_the_table_is_checked():
     assert package.CORE.game_aliases == {}           # the core's toy games: no alias, nothing written
 
 
+def test_older_revisions(monkeypatch):
+    """docs/az.md 73.3: a name's older layout revisions, each a registered game of its own (MTG Zero's `mtg` layout 9:
+    `mtg` layout 8 is `mtg_v8`). The stand-in: `toy_match` layout 2 now, layout 1 the game `toy_team`."""
+    monkeypatch.setattr(package.CORE, 'game_aliases', {'toy_match': {'layout': 2, 'before': 'toy', 'revisions': {1: 'toy_team'}}})
+    r = package.resolve_game
+    assert r('toy_match', 2) == 'toy_match'
+    assert r('toy_match', 1) == 'toy_team'           # a record of the older revision: its game now
+    assert r('toy_match', None) == 'toy'
+    assert r('toy_team', None) == 'toy_team'
+    for name, lay in (('toy_match', 3), ('toy_team', 1)):
+        with pytest.raises(package.GameAliasError):
+            r(name, lay)
+    assert package.layout_stamp('toy_match') == {'game_layout': 2} and package.layout_stamp('toy_team') == {}
+    for g in ('toy', 'toy_match', 'toy_team'):
+        assert package.record_game(package.set_game({}, g)) == g
+    for bad in ({1: 'toy_match'}, {2: 'x'}, {1: 'toy'}, {0: 'x'}, {1: ''}, {1: 'x', 3: 'x'}, [1]):
+        with pytest.raises(ValueError, match='revisions'):
+            package.GamePackage('t', 'T', ROOT, game_aliases={'toy_match': {'layout': 2, 'before': 'toy', 'revisions': bad}})
+    ok = package.GamePackage('t', 'T', ROOT, game_aliases={'toy_match': {'layout': 2, 'before': 'toy', 'revisions': {1: 'x'}}})
+    assert ok.game_aliases['toy_match']['revisions'] == {1: 'x'}
+
+
 def resolve(saved, **given):
     ns = argparse.Namespace(**{k: None for k in R.DEFAULTS})
     for k, v in given.items():

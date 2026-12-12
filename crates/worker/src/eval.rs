@@ -88,6 +88,9 @@ pub struct Expect {
     /// naming that name without a `game_layout` (exported before the change) is this game's.
     pub layout: Option<u32>,
     pub before_of: Option<String>,
+    /// The aliased name and older revision it is (`GameEntry::revision_of`, docs/az.md 73.3): a graph naming that name
+    /// with that `game_layout` is this game's.
+    pub revision_of: Option<(String, u32)>,
 }
 
 impl Expect {
@@ -103,12 +106,13 @@ impl Expect {
             option_pointers: info.option_pointers,
             layout: None,
             before_of: None,
+            revision_of: None,
         }
     }
 
     /// `Expect::of` of a registered game, with its alias (docs/az.md 73).
     pub fn of_entry(game: &crate::GameEntry, belief: bool) -> Expect {
-        Expect { game: game.name.to_string(), layout: game.layout, before_of: game.before_of.map(String::from), ..Expect::of(&(game.info)(), belief) }
+        Expect { game: game.name.to_string(), layout: game.layout, before_of: game.before_of.map(String::from), revision_of: game.revision_of.map(|(n, r)| (n.to_string(), r)), ..Expect::of(&(game.info)(), belief) }
     }
 
     /// A graph's or a reference set's game (`game`, its `game_layout`) is this one's: the same name and layout record,
@@ -120,6 +124,7 @@ impl Expect {
             (Some(g), None) if g == self.game => self.layout.is_none(),
             (Some(g), Some(Ok(l))) if g == self.game => self.layout == Some(*l),
             (Some(g), None) => self.before_of.as_deref() == Some(g),
+            (Some(g), Some(Ok(l))) => self.revision_of.as_ref().is_some_and(|(n, r)| n == g && r == l),
             _ => false,
         };
         (!ok).then(|| format!("a network of game {game:?}{}, the job plays {:?}{} (docs/az.md 73)", layout.map_or(String::new(), |l| format!(" layout {l}")), self.game, self.layout.map_or(String::new(), |l| format!(" layout {l}"))))

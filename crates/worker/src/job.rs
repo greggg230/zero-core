@@ -1292,7 +1292,7 @@ mod tests {
         assert!(check_file_sha256(&d.join("missing.onnx"), &good, None).is_err());
         // a wrong hash ends the job before ONNX Runtime is touched (there is no runtime here at all; the right hash
         // reaching the loader is the worker's integration tests': MTG Zero tests/test_worker_farm.py)
-        let want = Expect { game: "toy".into(), features: 1, actions: 1, aux_width: 0, belief: false, tails: vec![], option_pointers: false, layout: None, before_of: None };
+        let want = Expect { game: "toy".into(), features: 1, actions: 1, aux_width: 0, belief: false, tails: vec![], option_pointers: false, layout: None, before_of: None, revision_of: None };
         let ort = OrtCfg::cpu(d.join("no-onnxruntime.dll"), 1, false);
         let progress = Mutex::new(Progress::default());
         let kind = EvalKind::Onnx { model: p.clone(), ort, sha256: Some(bad.clone()), reference: None };

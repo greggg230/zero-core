@@ -315,7 +315,7 @@ mod tests {
         write(&p, &[0, 1, 2, 3], &[0.25, 0.75]);
         let r = load(&p).unwrap();
         assert_eq!((r.rows, r.batches.len(), r.batches[0].xs_idx.clone()), (3, 1, vec![0, 2, 4]));
-        let want = Expect { game: "toy".into(), features: 5, actions: 4, aux_width: 2, belief: true, tails: vec![], option_pointers: false, layout: None, before_of: None };
+        let want = Expect { game: "toy".into(), features: 5, actions: 4, aux_width: 2, belief: true, tails: vec![], option_pointers: false, layout: None, before_of: None, revision_of: None };
         check_meta(&r, &want, &[("checkpoint_sha256".into(), "ab".into())]).unwrap();
         assert!(check_meta(&r, &want, &[("checkpoint_sha256".into(), "cd".into())]).unwrap_err().contains("made for checkpoint ab"));
         assert!(check_meta(&r, &Expect { game: "mtg".into(), ..want.clone() }, &[]).is_err());
