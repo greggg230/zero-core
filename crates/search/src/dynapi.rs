@@ -806,7 +806,7 @@ impl<G: SearchGame> RowSink<G> for RowsBuf {
             *self.t_n.last_mut().ok_or("internal: a row tail without a row")? = tail.len() as u32;
             self.t_seg.extend_from_slice(tail.seg());
             self.t_slot.extend_from_slice(tail.slot());
-            self.t_val.extend_from_slice(tail.val());
+            tail.dense_into(&mut self.t_val);
         }
         if self.pointers {
             *self.ov_n.last_mut().ok_or("internal: row overrides without a row")? = ov.len() as u32;

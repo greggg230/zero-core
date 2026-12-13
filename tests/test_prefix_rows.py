@@ -1,7 +1,8 @@
-"""Prefix segments (docs/az.md 88): `toy_tail_hist`'s history tokens kept once per seat's store - the driver's sample
-dicts (`p_*` / `ps_*`), their concatenation and cuts, shard format v3 (written and read back bit for bit), the finite
-guard, and the window: `Window.tail.take` = the full dense rows, `Window.batch(tokens=...)`'s sparse memory = the
-batch of a window of the same rows stored dense, tensor for tensor."""
+"""Prefix segments (docs/az.md 88): `toy_tail_hist`'s history tokens kept once per seat's store, rows taking runs of
+its lists - the driver's sample dicts (`p_*` / `pr_*` / `ps_*`), their concatenation and cuts, canonical stores, a
+mutable segment's runs (tokens that change, come back, reorder, go away), the packed floats, shard format v3 (written
+and read back bit for bit), the finite guard, and the window: `Window.tail.take` = the full dense rows,
+`Window.batch(tokens=...)`'s sparse memory = the batch of a window of the same rows stored dense, tensor for tensor."""
 import numpy as np
 import pytest
 import torch
@@ -56,11 +57,16 @@ def naive_full(s, widths=WIDTHS):
             st = int(s['p_store'][r])
             for k in range(K):
                 base = int(s['ps_off'][st * K + k])
-                for tok in range(base, base + int(s['p_len'][r * K + k])):
-                    v = np.zeros(w[segs[k]], np.asarray(s['ps_val']).dtype)
-                    for q in range(int(s['ps_nz'][tok]), int(s['ps_nz'][tok + 1])):
-                        v[int(s['ps_col'][q])] = s['ps_val'][q]
-                    row.append((segs[k], int(s['ps_slot'][tok]), v))
+                for q in range(int(s['pr_off'][r * K + k]), int(s['pr_off'][r * K + k + 1])):
+                    a, n = base + int(s['pr_start'][q]), int(s['pr_len'][q])
+                    assert n >= 1 and a + n <= int(s['ps_off'][st * K + k + 1])
+                    for tok in range(a, a + n):
+                        v = np.zeros(w[segs[k]], np.asarray(s['ps_val']).dtype)
+                        for j in range(int(s['ps_nz'][tok]), int(s['ps_nz'][tok + 1])):
+                            v[int(s['ps_col'][j])] = s['ps_val'][j]
+                        row.append((segs[k], int(s['ps_slot'][tok]), v))
+        elif K:
+            assert s['pr_off'][r * K] == s['pr_off'][(r + 1) * K]
         out.append(row)
     return out
 
@@ -91,12 +97,18 @@ def dense_dict(s):
 
 def test_samples_carry_stores(S):
     assert INFO['prefix_segs'] == [2, 3]
-    assert list(S['p_segs']) == [2, 3] and S['p_store'].dtype == np.int32 and S['p_len'].dtype == np.uint32
+    assert list(S['p_segs']) == [2, 3] and S['p_store'].dtype == np.int32 and S['pr_off'].dtype == np.int64
+    assert S['pr_start'].dtype == S['pr_len'].dtype == np.uint32
     assert S['ps_val'].dtype == np.float32 and S['ps_col'].dtype == np.uint16
     protocol.validate_samples(S, F, tails=WIDTHS)
     N = len(S['player'])
-    assert len(S['p_len']) == 2 * N and not np.isin(S['t_seg'], [2, 3]).any()
-    taken = int(S['p_len'].sum())
+    assert len(S['pr_off']) == 2 * N + 1 and not np.isin(S['t_seg'], [2, 3]).any()
+    taken = int(S['pr_len'].sum())
+    # one store a seat and game; a marked item taken (a markh token changed) costs a row a second run, not a store
+    assert len(S['ps_off']) - 1 <= 2 * 2 * 8 and int(np.diff(S['pr_off']).max()) >= 2
+    # the driver's stores are canonical: Prefix.take of every row gives them back, array for array
+    again = R.Prefix.from_arrays(S, WIDTHS).take(np.arange(N)).arrays()
+    assert all(np.array_equal(again[k], S[k]) and again[k].dtype == S[k].dtype for k in protocol.PREFIX_SAMPLE_KEYS)
     assert (S['p_store'] >= 0).sum() > N // 2 and len(S['ps_slot']) * 4 < taken, (len(S['ps_slot']), taken)
     # the vectorised rebuild = the row-by-row one; the dense rows hold the history (a moves token per move)
     full = R.Tail.from_arrays(S, WIDTHS)
@@ -121,8 +133,8 @@ def test_concat_and_cuts_keep_the_rows(S):
     c = protocol.concat_samples(parts)
     protocol.validate_samples(c, F, tails=WIDTHS)
     same_rows(tail_rows(R.Tail.from_arrays(c, WIDTHS)), full)
-    for k in ('x', 'pi', 'opt_off', 't_off', 'p_len'):
-        assert np.array_equal(c[k], S[k]) if k != 'p_len' else len(c[k]) == len(S[k])
+    for k in ('x', 'pi', 'opt_off', 't_off', 'pr_off'):
+        assert np.array_equal(c[k], S[k]) if k != 'pr_off' else len(c[k]) == len(S[k])
     # a part without stores (its full tails) beside parts with them
     mixed = protocol.concat_samples([parts[0], dense_dict(parts[1]), parts[2]])
     a, b = cuts[0], cuts[3]
@@ -145,16 +157,22 @@ def test_v3_shards_round_trip(tmp_path, S):
     m = p['meta']
     assert m['x_version'] == 3 and m['p_segs'] == [2, 3]
     assert list(m)[:7] == ['game', 'features', 'actions', 'iter', 'x_format', 't_segs', 'option_pointers']
-    dt = {k: p[k].dtype for k in data.PREFIX_KEYS}
-    assert dt == {'p_store': np.int32, 'p_len': np.uint32, 'ps_off': np.int64, 'ps_slot': np.uint32,
-                  'ps_nnz': np.uint16, 'ps_col': np.uint16, 'ps_val': np.float16}
+    uints = (np.uint8, np.uint16, np.uint32, np.uint64)
+    assert p['p_store'].dtype in (np.int8, np.int16, np.int32, np.int64)
+    assert all(p[k].dtype in uints for k in ('pr_n', 'pr_start', 'pr_len', 'ps_n', 'ps_dslot', 'ps_n1', 'ps_n2'))
+    assert (p['ps_col'].dtype, p['ps_val'].dtype) == (np.uint8, np.float16)
+    assert len(p['pr_n']) == 2 * len(S['player']) and int(p['pr_n'].sum()) == len(p['pr_start']) == len(p['pr_len'])
+    assert int(p['ps_n'].sum()) == len(p['ps_dslot']) == len(p['ps_n1']) == len(p['ps_n2'])
     with np.load(paths[0]) as z:
         names = list(z.files)
     assert names[names.index('t_ptr'):] == list(data.ROW_KEYS_V3 + data.PREFIX_KEYS)
-    # the own tokens' floats sparse too (docs/az.md 88.2): counts, columns, the non-zero float16s
-    assert (p['t_nnz'].dtype, p['t_col'].dtype, p['t_val'].dtype) == (np.uint16, np.uint16, np.float16)
-    assert len(p['t_nnz']) == len(p['t_seg']) and int(p['t_nnz'].sum()) == len(p['t_col']) == len(p['t_val'])
-    assert not np.any(p['t_val'].view(np.uint16) == 0)
+    # the own tokens' floats packed too: counts of ones and others, delta columns, the others' float16s
+    assert p['t_slot'].dtype in uints and (p['t_col'].dtype, p['t_val'].dtype) == (np.uint8, np.float16)
+    assert len(p['t_n1']) == len(p['t_n2']) == len(p['t_seg']) and int(p['t_n2'].sum()) == len(p['t_val'])
+    for v in (p['t_val'], p['ps_val']):
+        assert not np.any(np.isin(v.view(np.uint16), [0, R.F16_ONE])), 'a stored +0 / 1.0'
+    # (the ones are most of the stored floats: they take a column byte each, no value)
+    assert int(p['ps_n1'].sum()) > int(p['ps_n2'].sum())
     tail, _ = data.shard_tail(p, WIDTHS)
     assert isinstance(tail, R.PTail) and isinstance(tail.own, R.STail)
     own16 = R.Tail(S['t_off'], S['t_seg'], S['t_slot'], S['t_val'].astype(np.float16), WIDTHS)
@@ -184,7 +202,7 @@ def test_v3_shards_round_trip(tmp_path, S):
     s3 = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in S.items()}
     s3['ps_val'][0], s3['ps_val'][1] = 1e-9, -0.0
     q = data.read_shard(write(tmp_path / 'tiny', s3)[0], dense=False)
-    assert len(q['ps_val']) == len(S['ps_val']) - 1
+    assert len(R.Prefix.from_shard(q, WIDTHS, [2, 3]).val) == len(S['ps_val']) - 1
     t3, _ = data.shard_tail(q, WIDTHS)
     same_rows(tail_rows(t3.dense()), [[(s, l, v.astype(np.float16)) for s, l, v in row] for row in naive_full(s3)])
 
@@ -277,3 +295,127 @@ def test_gated_rows_and_heldout_keep_the_stores(tmp_path, S):
     assert h['meta']['x_version'] == 3 and h['meta']['p_segs'] == [2, 3]
     tail, _ = data.shard_tail(h, WIDTHS)
     same_rows(tail_rows(tail.dense()), tail_rows(W3.tail.dense()))
+
+
+def test_packed_floats_round_trip():
+    rng = np.random.default_rng(3)
+    T = 300
+    cnt = rng.integers(0, 12, T)
+    cnt[:3] = 0
+    nz = np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)])
+    col = np.concatenate([np.sort(rng.choice(900, c, replace=False)) for c in cnt]).astype(np.uint16)
+    val = rng.choice(np.array([1.0, 1.0, 1.0, 0.5, -0.0, -1.0, 2.0, 65504.0], np.float16), int(nz[-1]))
+    pk = R.pack_floats(nz, col, val)
+    assert pk['col'].dtype == np.uint8 and pk['n1'].dtype == np.uint8 and np.any(pk['col'] == 255)
+    assert int(pk['n1'].sum()) == int((val.view(np.uint16) == R.F16_ONE).sum()) and len(pk['val']) == int(pk['n2'].sum())
+    nz2, col2, val2 = R.unpack_floats(pk['n1'], pk['n2'], pk['col'], pk['val'])
+    assert np.array_equal(nz2, nz) and np.array_equal(col2, col), 'columns ascending in each token'
+    for t in range(T):
+        a = sorted(zip(col[nz[t]:nz[t + 1]].tolist(), val[nz[t]:nz[t + 1]].view(np.uint16).tolist()))
+        b = sorted(zip(col2[nz[t]:nz[t + 1]].tolist(), val2[nz[t]:nz[t + 1]].view(np.uint16).tolist()))
+        assert a == b, t
+    # packing the unpacked floats (ones first) gives the same bytes; a cut stream is refused
+    pk2 = R.pack_floats(nz2, col2, val2)
+    assert all(np.array_equal(pk[k], pk2[k]) for k in pk)
+    with pytest.raises(ValueError, match='packed floats'):
+        R.unpack_floats(pk['n1'], pk['n2'], pk['col'][:-1], pk['val'])
+    off = np.array([0, 3, 3, 7, 8])
+    sl = np.array([0, 1, 2, 5, 4, 9, 9, 7], np.uint32)
+    ds = R.delta_slots(sl, off)
+    assert ds.tolist() == [0, 2, 2, 10, 1, 10, 0, 14] and np.array_equal(R.undelta_slots(ds, off), sl)
+    assert R.narrow_uint(np.array([255])).dtype == np.uint8 and R.narrow_uint(np.array([256])).dtype == np.uint16
+    assert R.narrow_uint(np.array([1 << 16])).dtype == np.uint32 and R.narrow_uint(np.array([1 << 40])).dtype == np.uint64
+
+
+def mutable_prefix():
+    """A Prefix of two seats' rows over two prefix segments, segment 0 mutable (tokens that change, come back,
+    reorder, go away), built by matching each row's tokens against its seat's lists as the driver does."""
+    segs, widths = [5, 6], {5: 4, 6: 3}
+    rng = np.random.default_rng(7)
+    rows = []
+    for r in range(60):
+        seat = r % 2
+        n0 = int(rng.integers(0, 6))
+        mut = [(j, tuple(np.float32(x) for x in rng.choice([0.0, 1.0, 0.5, -0.0], 4))) for j in range(n0)]
+        hist = [(j, (np.float32(1.0), np.float32(j / 8), np.float32(0.0))) for j in range(r // 2 + int(rng.integers(0, 2)))]
+        rows.append((seat, [mut, hist]))
+    lists = {}
+    store, roff, rstart, rlen = [], [0], [], []
+    for seat, segtoks in rows:
+        any_tok = any(len(t) for t in segtoks)
+        store.append(seat if any_tok else -1)
+        for k, toks in enumerate(segtoks):
+            L = lists.setdefault((seat, k), [])
+            cur = None
+            runs = []
+            for tok in toks:
+                key = (tok[0], tuple(np.asarray(tok[1], np.float32).view(np.uint32).tolist()))
+                if cur and cur[0] + cur[1] < len(L) and L[cur[0] + cur[1]] == key:
+                    cur[1] += 1
+                    continue
+                pos = max((i for i, x in enumerate(L) if x == key), default=None)
+                if pos is None:
+                    L.append(key)
+                    pos = len(L) - 1
+                if cur and cur[0] + cur[1] == pos:
+                    cur[1] += 1
+                else:
+                    if cur:
+                        runs.append(cur)
+                    cur = [pos, 1]
+            if cur:
+                runs.append(cur)
+            if store[-1] >= 0:
+                rstart += [a for a, _ in runs]
+                rlen += [n for _, n in runs]
+            roff.append(len(rstart))
+    off, slot, nz, col, val = [0], [], [0], [], []
+    for seat in (0, 1):
+        for k in (0, 1):
+            for sl, bits in lists.get((seat, k), []):
+                v = np.asarray(bits, np.uint32).view(np.float32)
+                c = np.flatnonzero(np.asarray(bits) != 0)
+                slot.append(sl)
+                col += c.tolist()
+                val += v[c].tolist()
+                nz.append(len(col))
+            off.append(len(slot))
+    want = [[(segs[k], sl, np.asarray(v, np.float32)) for k in (0, 1) for sl, v in segtoks[k]] for _, segtoks in rows]
+    pre = R.Prefix(segs, store, roff, rstart, rlen, off, slot, nz, col, np.asarray(val, np.float32), widths)
+    return pre, want, widths
+
+
+def test_mutable_segment_runs_and_canonical_cuts():
+    pre, want, widths = mutable_prefix()
+    N = pre.N
+    own = R.Tail.empty(N, widths)
+    same_rows(tail_rows(R.PTail(own, pre).take(np.arange(N))), want)
+    assert int(np.diff(pre.roff).max()) >= 3, 'no row of several runs'
+    rng = np.random.default_rng(2)
+    for _ in range(20):
+        idx = rng.integers(0, N, int(rng.integers(1, N)))
+        c = pre.take(idx)
+        same_rows(tail_rows(R.PTail(R.Tail.empty(len(idx), widths), c).take(np.arange(len(idx)))), [want[i] for i in idx])
+        # canonical: every list token taken by some row, runs never adjacent, take again the same arrays
+        L = c.lens()
+        i, k, t = c.toks(np.arange(c.N))
+        assert np.array_equal(np.unique(t), np.arange(c.NS))
+        rs = c.run_rowseg()
+        assert not np.any((rs[1:] == rs[:-1]) & (c.rstart[:-1].astype(np.int64) + c.rlen[:-1] == c.rstart[1:]))
+        again = c.take(np.arange(c.N)).arrays()
+        assert all(np.array_equal(again[kk], v) for kk, v in c.arrays().items())
+        assert np.array_equal(L, pre.lens()[idx])
+    # concat of cuts = the rows; the shard arrays round trip (float16)
+    parts = [pre.take(np.arange(a, b)) for a, b in ((0, 13), (13, 14), (14, N))]
+    cat = R.Prefix.concat(parts)
+    same_rows(tail_rows(R.PTail(own, cat).take(np.arange(N))), want)
+    c16 = pre.take(np.arange(N)).cast(np.float16)
+    back = R.Prefix.from_shard(c16.shard_arrays(), widths, [5, 6])
+    same_rows(tail_rows(R.PTail(R.Tail.empty(N, widths, np.float16), back).take(np.arange(N))),
+              [[(s, l, v.astype(np.float16)) for s, l, v in row] for row in want])
+    # the sparse memory of the stored rows = their dense memory
+    m = R.memory_mem(R.Tail.empty(5, widths), pre, np.arange(5, 10), 'cpu')
+    full = R.PTail(own, pre).take(np.arange(5, 10))
+    dense = torch.zeros((len(m['row']), 4)).index_put_((m['nz_tok'], m['nz_col']), m['nz_val'])
+    row, seg, slot, val = full.padded()
+    assert np.array_equal(dense.numpy().view(np.uint32), val.view(np.uint32))

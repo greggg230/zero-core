@@ -319,6 +319,11 @@ impl Progress {
             "selftest_max_abs": self.selftest_max_abs.map(|m| if m.is_finite() { json!(m) } else { json!("inf") }),
             "leaves_per_s": if self.wall_s > 0.0 { ((self.leaves as f64 / self.wall_s) * 10.0).round() / 10.0 } else { 0.0 },
         });
+        if let Some(m) = crate::memcache::stats() {
+            // (a memory network's key / value cache: only a job that sees memory tokens - every other job's stats as
+            // before; zero-core docs/az.md 88)
+            v["mem_cache"] = m;
+        }
         if self.branches > 0 || self.neartie > 0 {
             // (branched games: only a job that plays them - every other job's stats as before)
             v["branches"] = json!(self.branches);
@@ -604,7 +609,11 @@ impl Recorder {
             }
             self.t_seg.extend_from_slice(&b.t_seg);
             self.t_slot.extend_from_slice(&b.t_slot);
-            self.t_val.extend_from_slice(&b.t_val);
+            if b.has_sparse() {
+                self.t_val.extend_from_slice(&b.dense_t_val());
+            } else {
+                self.t_val.extend_from_slice(&b.t_val);
+            }
         }
         if !b.ov_off.is_empty() {
             self.pointers = true;

@@ -56,6 +56,12 @@ impl Npy {
     pub fn f16(v: &[f16], shape: Vec<usize>) -> Npy {
         Npy { descr: "<f2".into(), shape, data: v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect() }
     }
+    pub fn u8(v: &[u8], shape: Vec<usize>) -> Npy {
+        Npy { descr: "|u1".into(), shape, data: v.to_vec() }
+    }
+    pub fn u64(v: &[u64], shape: Vec<usize>) -> Npy {
+        Npy { descr: "<u8".into(), shape, data: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+    }
     pub fn i8(v: &[i8], shape: Vec<usize>) -> Npy {
         Npy { descr: "|i1".into(), shape, data: v.iter().map(|x| *x as u8).collect() }
     }
@@ -92,6 +98,100 @@ fn narrow(v: &[i64], shape: Vec<usize>) -> Npy {
         Npy::i32(&v.iter().map(|&x| x as i32).collect::<Vec<_>>(), shape)
     } else {
         Npy::i64(v, shape)
+    }
+}
+
+/// `rows.narrow_uint`: the narrowest of uint8 / uint16 / uint32 / uint64 holding every value (empty: uint8).
+pub fn narrow_u(v: &[u64], shape: Vec<usize>) -> Npy {
+    let hi = v.iter().copied().max().unwrap_or(0);
+    if hi <= u8::MAX as u64 {
+        Npy::u8(&v.iter().map(|&x| x as u8).collect::<Vec<_>>(), shape)
+    } else if hi <= u16::MAX as u64 {
+        Npy::u16(&v.iter().map(|&x| x as u16).collect::<Vec<_>>(), shape)
+    } else if hi <= u32::MAX as u64 {
+        Npy::u32(&v.iter().map(|&x| x as u32).collect::<Vec<_>>(), shape)
+    } else {
+        Npy::u64(v, shape)
+    }
+}
+
+/// Sparse float16 tokens as format v3 stores them (`rows.pack_floats`, docs/az.md 88): per token `n1` its floats that
+/// are exactly 1.0 (no value stored) and `n2` the others, `col` the columns - each token's ones, then its others, each
+/// part ascending - as deltas in bytes (a part's first column, then each column minus the one before; a delta d is
+/// d / 255 bytes 255 and then d % 255), `val` the others' values.
+#[derive(Default)]
+pub struct PackedFloats {
+    pub n1: Vec<u64>,
+    pub n2: Vec<u64>,
+    pub col: Vec<u8>,
+    pub val: Vec<f16>,
+}
+
+const F16_ONE: u16 = 0x3C00;
+
+impl PackedFloats {
+    fn put(&mut self, d: u32) {
+        for _ in 0..d / 255 {
+            self.col.push(255);
+        }
+        self.col.push((d % 255) as u8);
+    }
+    /// A token's non-zero floats (column, value), columns ascending.
+    pub fn push(&mut self, ents: &[(u16, f16)]) {
+        let (mut a, mut b) = (0u64, 0u64);
+        let mut prev: Option<u16> = None;
+        for &(c, v) in ents {
+            if v.to_bits() == F16_ONE {
+                self.put((c - prev.unwrap_or(0)) as u32);
+                prev = Some(c);
+                a += 1;
+            }
+        }
+        prev = None;
+        for &(c, v) in ents {
+            if v.to_bits() != F16_ONE {
+                self.put((c - prev.unwrap_or(0)) as u32);
+                prev = Some(c);
+                self.val.push(v);
+                b += 1;
+            }
+        }
+        self.n1.push(a);
+        self.n2.push(b);
+    }
+    /// The inverse of `push` for every token: (nz offsets [T + 1], col, value) - each token's ones then others.
+    pub fn unpack(n1: &[u64], n2: &[u64], col: &[u8], val: &[f16]) -> Result<(Vec<usize>, Vec<u16>, Vec<f16>), String> {
+        let (mut nz, mut cs, mut vs) = (vec![0usize], Vec::new(), Vec::new());
+        let (mut q, mut v) = (0usize, 0usize);
+        for (&a, &b) in n1.iter().zip(n2) {
+            for (n, one) in [(a, true), (b, false)] {
+                let mut c = 0u32;
+                for _ in 0..n {
+                    let mut d = 0u32;
+                    loop {
+                        let x = *col.get(q).ok_or("packed columns: past the end")?;
+                        q += 1;
+                        d += x as u32;
+                        if x < 255 {
+                            break;
+                        }
+                    }
+                    c += d;
+                    cs.push(u16::try_from(c).map_err(|_| "packed columns: a column past 65535")?);
+                    if one {
+                        vs.push(f16::from_bits(F16_ONE));
+                    } else {
+                        vs.push(*val.get(v).ok_or("packed values: past the end")?);
+                        v += 1;
+                    }
+                }
+            }
+            nz.push(cs.len());
+        }
+        if q != col.len() || v != val.len() {
+            return Err(format!("packed floats: {} of {} column bytes, {v} of {} values used", q, col.len(), val.len()));
+        }
+        Ok((nz, cs, vs))
     }
 }
 
@@ -346,60 +446,75 @@ pub fn shard_arrays(games: &[GameSamples], f: usize, sparse: bool, v2: Option<&R
         if fmt.prefix.is_empty() {
             out.push(("t_val", Npy::f16(&tv, vec![tv.len()])));
         } else {
-            // format v3 (data.py `compact_rows`, docs/az.md 88.2): the own tokens' floats sparse - t_nnz uint16 [NT]
-            // (each token's count), t_col uint16, t_val float16 (the floats whose float16 bits are not 0)
+            // format v3 (data.py `compact_rows`, docs/az.md 88): the own tokens' slots narrow, their floats packed
+            // (`PackedFloats`: t_n1, t_n2, t_col, t_val)
             let width = |sg: u16| fmt.tails.iter().find(|t| t.0 == sg).map_or(0, |t| t.2);
-            let (mut nn, mut tc, mut sv) = (Vec::with_capacity(ts.len()), Vec::new(), Vec::new());
+            let mut pk = PackedFloats::default();
+            let mut ents: Vec<(u16, f16)> = Vec::new();
             let mut at = 0usize;
             for &sg in &ts {
                 let w = width(sg);
-                let before = tc.len();
+                ents.clear();
                 for (c, h) in tv[at..at + w].iter().enumerate() {
                     if h.to_bits() != 0 {
-                        tc.push(c as u16);
-                        sv.push(*h);
+                        ents.push((c as u16, *h));
                     }
                 }
                 at += w;
-                let k = tc.len() - before;
-                if k > u16::MAX as usize {
-                    return Err(format!("a tail token of {k} non-zero floats (a shard counts them in uint16)"));
-                }
-                nn.push(k as u16);
+                pk.push(&ents);
             }
             if at != tv.len() {
                 return Err(format!("tail floats {} for tokens of {at}", tv.len()));
             }
-            out.push(("t_nnz", Npy::u16(&nn, vec![nn.len()])));
-            out.push(("t_col", Npy::u16(&tc, vec![tc.len()])));
-            out.push(("t_val", Npy::f16(&sv, vec![sv.len()])));
+            let tl64: Vec<u64> = tl.iter().map(|&x| x as u64).collect();
+            out.pop();
+            out.push(("t_slot", narrow_u(&tl64, vec![tl64.len()])));
+            out.push(("t_n1", narrow_u(&pk.n1, vec![pk.n1.len()])));
+            out.push(("t_n2", narrow_u(&pk.n2, vec![pk.n2.len()])));
+            out.push(("t_col", Npy::u8(&pk.col, vec![pk.col.len()])));
+            out.push(("t_val", Npy::f16(&pk.val, vec![pk.val.len()])));
         }
         out.push(("ov_ptr", Npy::i64(&op, vec![n + 1])));
         out.push(("ov_opt", Npy::i32(&oo, vec![oo.len()])));
         out.push(("ov_tok", Npy::i64(&ot, vec![ot.len()])));
         if !fmt.prefix.is_empty() {
-            // format v3 (data.py `compact_prefix`, docs/az.md 88): the rows' stores, local to the shard, their values
-            // float16 (a value whose float16 is +0 dropped)
+            // format v3 (data.py `compact_rows`, docs/az.md 88): the rows' stores, local to the shard (canonical), their
+            // values float16 (a value whose float16 is +0 dropped), every count narrow and the floats packed
             let k = fmt.prefix.len();
             let p = zero_search::tail::prefix_arrays(recs.iter().map(|r| &r.tail), k, f16::from_f32, |h: &f16| h.to_bits() == 0);
             if let Some(i) = bad(&p.val) {
                 probs.push(format!("ps_val: non-finite prefix float {i}"));
             }
-            out.push(("p_store", Npy::i32(&p.store, vec![n])));
-            out.push(("p_len", Npy::u32(&p.len, vec![n * k])));
-            out.push(("ps_off", Npy::i64(&p.off, vec![p.off.len()])));
-            out.push(("ps_slot", Npy::u32(&p.slot, vec![p.slot.len()])));
-            let mut nnz = Vec::with_capacity(p.slot.len());
-            for w in p.nz.windows(2) {
-                let k = (w[1] - w[0]) as usize;
-                if k > u16::MAX as usize {
-                    return Err(format!("a store token of {k} non-zero floats (a shard counts them in uint16)"));
+            let u = |v: &[u32]| v.iter().map(|&x| x as u64).collect::<Vec<u64>>();
+            let d = |o: &[i64]| o.windows(2).map(|w| (w[1] - w[0]) as u64).collect::<Vec<u64>>();
+            out.push(("p_store", narrow(&p.store.iter().map(|&x| x as i64).collect::<Vec<_>>(), vec![n])));
+            out.push(("pr_n", narrow_u(&d(&p.roff), vec![n * k])));
+            out.push(("pr_start", narrow_u(&u(&p.rstart), vec![p.rstart.len()])));
+            out.push(("pr_len", narrow_u(&u(&p.rlen), vec![p.rlen.len()])));
+            let pn = d(&p.off);
+            out.push(("ps_n", narrow_u(&pn, vec![pn.len()])));
+            // (the slots: each list's first, then each minus the one before, zigzag - `rows.delta_slots`)
+            let mut ds = Vec::with_capacity(p.slot.len());
+            for w in p.off.windows(2) {
+                let mut prev = 0i64;
+                for &sl in &p.slot[w[0] as usize..w[1] as usize] {
+                    let d = sl as i64 - prev;
+                    ds.push(if d >= 0 { 2 * d as u64 } else { (-2 * d - 1) as u64 });
+                    prev = sl as i64;
                 }
-                nnz.push(k as u16);
             }
-            out.push(("ps_nnz", Npy::u16(&nnz, vec![nnz.len()])));
-            out.push(("ps_col", Npy::u16(&p.col, vec![p.col.len()])));
-            out.push(("ps_val", Npy::f16(&p.val, vec![p.val.len()])));
+            out.push(("ps_dslot", narrow_u(&ds, vec![ds.len()])));
+            let mut pk = PackedFloats::default();
+            let mut ents: Vec<(u16, f16)> = Vec::new();
+            for w in p.nz.windows(2) {
+                ents.clear();
+                ents.extend((w[0] as usize..w[1] as usize).map(|q| (p.col[q], p.val[q])));
+                pk.push(&ents);
+            }
+            out.push(("ps_n1", narrow_u(&pk.n1, vec![pk.n1.len()])));
+            out.push(("ps_n2", narrow_u(&pk.n2, vec![pk.n2.len()])));
+            out.push(("ps_col", Npy::u8(&pk.col, vec![pk.col.len()])));
+            out.push(("ps_val", Npy::f16(&pk.val, vec![pk.val.len()])));
         }
     }
     Ok((out, extra, probs))
@@ -533,6 +648,37 @@ mod tests {
         assert_eq!(narrow(&[-128, 127], vec![2]).descr, "|i1");
         assert_eq!(narrow(&[300], vec![1]).descr, "<i2");
         assert_eq!(narrow(&[70000], vec![1]).descr, "<i4");
+    }
+
+    #[test]
+    fn packed_floats_round_trip() {
+        // ones without values, others with; columns as delta bytes, a delta past 254 as 255s and the rest
+        let h = f16::from_f32;
+        let toks: Vec<Vec<(u16, f16)>> = vec![
+            vec![(0, h(1.0)), (3, h(0.5)), (4, h(1.0)), (300, h(1.0)), (301, h(-0.0)), (700, h(2.0))],
+            vec![],
+            vec![(255, h(1.0)), (510, h(0.25)), (765, h(1.0))],
+            vec![(9, h(-1.0))],
+        ];
+        let mut pk = PackedFloats::default();
+        for t in &toks {
+            pk.push(t);
+        }
+        assert_eq!((pk.n1.clone(), pk.n2.clone()), (vec![3, 0, 2, 0], vec![3, 0, 1, 1]));
+        assert_eq!(&pk.col[..5], &[0, 4, 255, 41, 3], "ones of token 0: 0, +4, +296 (255 then 41); others from 3");
+        let (nz, col, val) = PackedFloats::unpack(&pk.n1, &pk.n2, &pk.col, &pk.val).unwrap();
+        assert_eq!(nz, vec![0, 6, 6, 9, 10]);
+        for (t, want) in toks.iter().enumerate() {
+            let mut got: Vec<(u16, u16)> = (nz[t]..nz[t + 1]).map(|q| (col[q], val[q].to_bits())).collect();
+            got.sort();
+            assert_eq!(got, want.iter().map(|&(c, v)| (c, v.to_bits())).collect::<Vec<_>>());
+        }
+        assert!(PackedFloats::unpack(&pk.n1, &pk.n2, &pk.col[..pk.col.len() - 1], &pk.val).is_err());
+        assert_eq!(narrow_u(&[], vec![0]).descr, "|u1");
+        assert_eq!(narrow_u(&[255], vec![1]).descr, "|u1");
+        assert_eq!(narrow_u(&[256], vec![1]).descr, "<u2");
+        assert_eq!(narrow_u(&[70000], vec![1]).descr, "<u4");
+        assert_eq!(narrow_u(&[1 << 40], vec![1]).descr, "<u8");
     }
 
     #[test]

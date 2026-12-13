@@ -35,6 +35,7 @@ pub mod evaljob;
 pub mod fuzz;
 pub mod gpu;
 pub mod job;
+pub mod memcache;
 pub mod npz;
 pub mod platform;
 pub mod probe;

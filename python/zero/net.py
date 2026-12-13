@@ -658,7 +658,7 @@ class XBlock(nn.Module):
         self.o = nn.Linear(dm, d, bias=False)
 
     def forward(self, h, k, v, mask):
-        """h [B, T, d]; k, v [B, heads, M, dm / heads]; mask [B, 1, 1, M] bool (False: padding)."""
+        """h [B, T, d]; k, v [B, heads, M, dm / heads]; mask [B, 1, 1, M] bool (False: padding), or None (none)."""
         B, T, _ = h.shape
         q = self.q(self.ln(h)).view(B, T, self.h, -1).transpose(1, 2)
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
@@ -1183,6 +1183,52 @@ class TokenNet(nn.Module):
                     x = x.index_add(0, sel, self.emb(self._identity(val[sel], ids[kk])))
         return x
 
+    def _memory_embed_groups(self, groups):
+        """Memory tokens' embeddings [sum n, d] (docs/az.md 88.6), one memory segment's tokens a group: `groups` = [(the
+        segment's index, its tokens' slots int64 [n], their floats [n, the segment's width])], the result in group
+        order. `_memory_embed`'s sums of the same products (to float rounding: other blockings), each segment's input
+        map, position map and identity on its own tokens alone: a quarter of the position products with four memory
+        segments, no float past a token's width, no selection kernel (the caller grouped the tokens)."""
+        parts = []
+        for j, slot, val in groups:
+            t = self.tails.index(j)
+            psi = self._psi(slot - self.segs[j]['count'])
+            x = self.seg_in[j](val) + (self.tail_base[t] + F.linear(psi, self.pos_tail[t].weight))
+            if self.segs[j]['id'] is not None:
+                x = x + self.emb(self._identity(val, self.segs[j]['id']))
+            parts.append(x)
+        if not parts:
+            return self.mem_kv.weight.new_zeros(0, self.d)
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    def _memory_embed_sparse(self, mem):
+        """`_memory_embed` of sparse memory tokens ('seg', 'slot', 'nz_tok' / 'nz_col' / 'nz_val': `data.Window.batch`'s,
+        the training batches; docs/az.md 88.6): each memory segment's tokens made dense at the segment's own width (not
+        the widest tail segment's), embedded by `_memory_embed_groups`, then put back in token order. Not in a graph
+        capture (data-dependent shapes)."""
+        seg, slot = mem['seg'], mem['slot']
+        NM = int(seg.shape[0])
+        k = self.seg_memk[seg]
+        order = torch.argsort(k, stable=True)
+        cnt = torch.bincount(k, minlength=len(self.mem)).tolist()
+        rank = torch.empty_like(order)
+        rank[order] = torch.arange(NM, device=seg.device)
+        nzr = rank[mem['nz_tok']]                                     # each non-zero's token in segment order
+        nzc, nzv = mem['nz_col'], mem['nz_val'].float()
+        so = slot[order]
+        groups, at = [], 0
+        for kk, j in enumerate(self.mem):
+            n = cnt[kk]
+            if not n:
+                continue
+            w = self.segs[j]['width']
+            sel = ((nzr >= at) & (nzr < at + n)).nonzero(as_tuple=True)[0]
+            val = torch.zeros(n * w, dtype=torch.float32, device=seg.device)
+            val = val.index_put_(((nzr[sel] - at) * w + nzc[sel],), nzv[sel]).view(n, w)
+            groups.append((j, so[at:at + n], val))
+            at += n
+        return self._memory_embed_groups(groups).index_select(0, rank)
+
     def _split_memory(self, tail, ov):
         """A tail's memory tokens apart (docs/az.md 88) -> (the trunk's tail, the memory tail, `ov` with its tail
         references moved to the trunk's tail; an override naming a memory token is refused)."""
@@ -1224,35 +1270,79 @@ class TokenNet(nn.Module):
         """`_memory_kv` with shapes fixed by the inputs' (`forward_static`, the graphs): `mem` the memory tokens as a
         tail ('seg' / 'slot' [NM] and their floats: 'val' [NM, Wt], or sparse - 'nz_tok' / 'nz_col' / 'nz_val' [NNZ],
         each nonzero's token, column and value: `data.Window.batch`'s) and 'full' int64 [B, M] each row's tokens' indexes
-        in it (-1: padding) -> (K, V [B, heads, 1 + M, dm / heads], mask [B, 1 + M]): slot 0 the null one, then the row's
-        tokens. The same keys and values as `_memory_kv`'s (the same maps of the same embeddings; the padding masked).
-        The embedding `_tail_embed`'s eager one, but in a graph capture (its static one)."""
+        in it (-1: padding) -> (K, V [B, heads, 1 + M, dm / heads], mask [B, 1, 1, 1 + M]): slot 0 the null one, then the
+        row's tokens. The same keys and values as `_memory_kv`'s (the same maps of the same embeddings; the padding
+        masked). The embedding `_tail_embed`'s eager one, but in a graph capture (its static one).
+        Or `mem` = {'kv', 'full'}: the tokens' keys / values computed before (`memory_kv_tokens`; an evaluator's cache,
+        `memkv.MemoryKVCache`): 'kv' [S, 2 dm] with row 0 the null slot's (zeros), 'full' int64 [B, M] indexes into it
+        (-1: padding) - `_memory_rows`, the gather this path makes of the tokens it embeds."""
         mf = mem['full']
         if mf.dim() != 2 or mf.shape[0] != B:
             raise ValueError(f'forward_static: memory full {tuple(mf.shape)} for {B} rows (docs/az.md 88)')
+        if 'kv' in mem:
+            K, V, mk = self._memory_rows(mem['kv'], mf, B)
+            return K, V, mk[:, None, None, :]
         NM = int(mem['seg'].shape[0])
-        dm, hm = self.mem_dim, self.mem_heads
+        dm = self.mem_dim
         dev = mf.device
         zero = torch.zeros(1, 2 * dm, device=dev, dtype=self.mem_kv.weight.dtype)
+        if NM:
+            kv = self.memory_kv_tokens(mem)
+            src = torch.cat([zero.to(kv.dtype), kv])
+        else:
+            src = zero
+        K, V, mk = self._memory_rows(src, torch.where(mf >= 0, mf + 1, -1), B)
+        return K, V, mk[:, None, None, :]
+
+    def memory_kv_tokens(self, mem):
+        """Memory tokens' keys / values [NM, 2 dm] (docs/az.md 88): `mem_kv(mem_ln(embedding))`, each token's a function
+        of its segment, slot and floats alone. `mem` as `_memory_kv_static`'s ('seg', 'slot', and 'val' [NM, Wt] or the
+        sparse 'nz_tok' / 'nz_col' / 'nz_val'; Wt at least the memory segments' widest)."""
+        if 'val' not in mem and not _capturing(mem['seg']):
+            return self.mem_kv(self.mem_ln(self._memory_embed_sparse(mem)))
         if 'val' not in mem:
             # (sparse floats: the dense rows made on the device; measured: a sparse input map - per non-zero, its
             # column's weights - trains slower on a CPU than the dense products, its backward a scatter of NNZ x d)
+            NM = int(mem['seg'].shape[0])
             wt = max(self.segs[j]['width'] for j in self.tails)
-            val = torch.zeros(NM * wt, dtype=torch.float32, device=dev)
+            val = torch.zeros(NM * wt, dtype=torch.float32, device=mem['seg'].device)
             val.index_put_((mem['nz_tok'] * wt + mem['nz_col'],), mem['nz_val'].float())
             mem = {'seg': mem['seg'], 'slot': mem['slot'], 'val': val.view(NM, wt)}
-        if NM:
-            kv = self.mem_kv(self.mem_ln(self._memory_embed(mem)))
-            src = torch.cat([kv, zero.to(kv.dtype)])
-        else:
-            src = zero
-        has = mf >= 0
-        idx = torch.cat([torch.full((B, 1), NM, dtype=torch.long, device=dev), torch.where(has, mf, NM)], 1)
+        return self.mem_kv(self.mem_ln(self._memory_embed(mem)))
+
+    def empty_tail(self, device):
+        """A `tail` without a token on `device` (`forward`'s, the trunk's tail of rows whose tail tokens are all memory:
+        an evaluator's cache, docs/az.md 88.6), made once per device."""
+        cache = getattr(self, '_empty_tail', None)
+        if cache is None or cache[0] != torch.device(device):
+            z = torch.zeros(0, dtype=torch.long, device=device)
+            cache = self._empty_tail = (torch.device(device), {'row': z, 'seg': z, 'slot': z,
+                                                               'val': torch.zeros(0, self.t_width, device=device)})
+        return dict(cache[1])
+
+    def memory_kv_groups(self, groups):
+        """Memory tokens' keys / values [sum n, 2 dm] of `_memory_embed_groups`' groups (a segment's tokens a group: an
+        evaluator's cache embeds the tokens it lacks so, docs/az.md 88.6)."""
+        return self.mem_kv(self.mem_ln(self._memory_embed_groups(groups)))
+
+    def _memory_rows(self, src, full, B):
+        """Each row's memory from keys / values made before: `src` [S, 2 dm] (row 0 the null slot's: zeros), `full`
+        int64 [B, M] the row's tokens' rows of `src` (-1: padding) -> (K, V [B, heads, 1 + M, dm / heads], mask
+        [B, 1 + M] bool). One gather, no data-dependent shape (a graph capture takes it, `src` a buffer of fixed
+        size); the padding gathers row 0 (finite) and is masked."""
+        if full.dim() != 2 or full.shape[0] != B:
+            raise ValueError(f'TokenNet: memory full {tuple(full.shape)} for {B} rows (docs/az.md 88)')
+        dm, hm = self.mem_dim, self.mem_heads
+        if src.dim() != 2 or src.shape[1] != 2 * dm:
+            raise ValueError(f'TokenNet: memory keys / values {tuple(src.shape)}, [S, {2 * dm}] wanted (docs/az.md 88)')
+        dev = full.device
+        has = full >= 0
+        idx = torch.cat([torch.zeros(B, 1, dtype=torch.long, device=dev), torch.where(has, full, 0)], 1)
         mk = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=dev), has], 1)
         M1 = idx.shape[1]
         KV = src.index_select(0, idx.reshape(-1)).view(B, M1, 2 * dm)
         K, V = KV.view(B, M1, 2, hm, dm // hm).permute(2, 0, 3, 1, 4)
-        return K, V, mk[:, None, None, :]
+        return K, V, mk
 
     def _tail_embed_static(self, seg, slot, val):
         """`_tail_embed` with no data-dependent shape and few kernels (forward_static, the CUDA graphs): every
@@ -1669,17 +1759,22 @@ class TokenNet(nn.Module):
             return pol[:, :self.actions], vlog, self.mar(z), _aux_out(self, z, aux_rows, rraw)
         return pol[:, :self.actions], vlog, self.mar(z)
 
-    def forward(self, x, n_players, aux=False, aux_rows=None, tail=None, ov=None):
+    def forward(self, x, n_players, aux=False, aux_rows=None, tail=None, ov=None, mem=None):
         """As `Net.forward`. `tail` (required, possibly empty, iff the network has tail segments) = {'row':
         int64 [NT] ascending, 'seg': int64 [NT] (segment index), 'slot': int64 [NT], 'val': float32 [NT, Wt]};
         `ov` (required, possibly empty, iff option_pointers) = {'row', 'act' (the option's action), 'ref' (the
         target's extended position: n_tok + j a tail token; -1 the generic logit), 'col' (the segment's
         pointer column)}: int64 [NO] each, resolved on the host (docs/az.md 43.5-43.7). With no tail token
-        and no override: the forward of before, line for line."""
+        and no override: the forward of before, line for line.
+        `mem` (a network with memory segments, docs/az.md 88; optional): the rows' memory given apart, as
+        `forward_static`'s (`_memory_kv_static`: the tokens, or their keys / values made before - {'kv', 'full'}, an
+        evaluator's cache `memkv.MemoryKVCache`); `tail` then holds no memory token."""
         x = x[:, :self.features]
         NT, NO = self._tail_args(tail, ov)
-        if NT or NO:
-            return self._forward_ext(x, n_players, aux, aux_rows, tail, ov, NT, NO)
+        if mem is not None and not self.mem:
+            raise ValueError('TokenNet: `mem` for a network without memory segments (docs/az.md 88)')
+        if NT or NO or mem is not None:
+            return self._forward_ext(x, n_players, aux, aux_rows, tail, ov, NT, NO, mem)
         rraw = ent = None
         if self.readers is not None:
             rraw, ent = _read(self, x)
@@ -1701,7 +1796,7 @@ class TokenNet(nn.Module):
             pol = pol.index_copy(0, r, pc.to(pol.dtype))
         return self._heads(z, pol, n_players, aux, aux_rows, rraw)
 
-    def _forward_ext(self, x, n_players, aux, aux_rows, tail, ov, NT, NO):
+    def _forward_ext(self, x, n_players, aux, aux_rows, tail, ov, NT, NO, mem=None):
         """`forward` of a batch with tail tokens or pointer overrides (docs/az.md 43.5-43.7): each row's tail
         tokens packed after its head tokens, rows sorted by token count and chunked as `forward`; a chunk
         holding gated tokens runs the weighted trunk; the overrides are applied per chunk."""
@@ -1709,7 +1804,13 @@ class TokenNet(nn.Module):
         if NT:
             self._check_tail(tail, B, eager=True)
         mkv = None
-        if self.mem and NT:
+        if mem is not None:
+            # (docs/az.md 88: the memory given apart - `forward`'s `mem` -, the tail the trunk's alone)
+            if NT and bool(self.seg_ismem[tail['seg'].clamp(0, len(self.segs) - 1)].any()):
+                raise ValueError('TokenNet: a memory token in `tail` beside `mem` (docs/az.md 88: the memory given apart)')
+            K, V, mk = self._memory_kv_static(mem, B)
+            mkv = (K, V, mk[:, 0, 0])
+        elif self.mem and NT:
             # (docs/az.md 88: the memory tokens apart - their keys / values per row, padded -, the trunk's tail without them)
             tail, mtail, ov = self._split_memory(tail, ov)
             NT = int(tail['seg'].shape[0])
@@ -1744,8 +1845,12 @@ class TokenNet(nn.Module):
             ext = {'w': None, 'explicit': explicit, 'ov': None, 'mem': None}
             if mkv is not None:
                 K, V, mk = mkv
-                Mc = int(mk[r].sum(1).max())
-                ext['mem'] = (K[r, :, :Mc], V[r, :, :Mc], mk[r, :Mc][:, None, None, :])
+                mr = mk[r]
+                Mc = int(mr.sum(1).max())
+                mr = mr[:, :Mc]
+                # (no padding in the chunk - one row, or rows of as many memory tokens -: no mask, SDPA's unmasked
+                # kernel; measured on a CPU, 1-2 rows of ~300 memory tokens: ~10-20% less per read)
+                ext['mem'] = (K[r, :, :Mc], V[r, :, :Mc], None if bool(mr.all()) else mr[:, None, None, :])
             if tg is not None and bool(tg[r, :Tc].any()):
                 ext['w'] = tw[r, :Tc]
             if ovx is not None:

@@ -1206,15 +1206,97 @@ pub struct Batch {
     /// Network batches of a game with `SearchGame::TAILS` (docs/search.md 2.15; else all empty): row b's tail
     /// tokens are `[t_off[b], t_off[b + 1])` of `t_seg` / `t_slot` (B + 1 offsets even if every row's tail is
     /// empty), their floats consecutive in `t_val` (`width(seg)` each).
+    ///
+    /// A game with `SearchGame::SPARSE_SEGS` (docs/az.md 88.6): the tokens of those segments have no floats in `t_val`
+    /// (it holds the other tokens' only) but their non-zeros in `ts_*`: row b's sparse tokens are its last
+    /// `ts_row[b + 1] - ts_row[b]` tokens, sparse tokens `ts_row[b]..ts_row[b + 1]`; sparse token k's non-zero floats
+    /// are `ts_val[ts_off[k]..ts_off[k + 1]]` at columns `ts_col[..]` (ascending; non-zero by their bits). `t_segs` /
+    /// `t_sparse` the game's `TAILS` / `SPARSE_SEGS` (`dense_t_val` gives the dense floats). All empty otherwise.
     pub t_off: Vec<i64>,
     pub t_seg: Vec<u16>,
     pub t_slot: Vec<u32>,
     pub t_val: Vec<f32>,
+    pub t_segs: &'static [crate::tail::TailSeg],
+    pub t_sparse: &'static [u16],
+    pub ts_row: Vec<i64>,
+    pub ts_off: Vec<i64>,
+    pub ts_col: Vec<u16>,
+    pub ts_val: Vec<f32>,
     /// With `SearchGame::OPTION_POINTERS` (else empty): row b's overrides are `[ov_off[b], ov_off[b + 1])` of
     /// `ov_opt` (the option's index in the row) / `ov_tok` (`tail::pack_tok`, or -1: the generic logit).
     pub ov_off: Vec<i64>,
     pub ov_opt: Vec<i32>,
     pub ov_tok: Vec<i64>,
+}
+
+impl Batch {
+    /// Whether the tail has sparse tokens' arrays (`ts_*`, docs/az.md 88.6).
+    pub fn has_sparse(&self) -> bool {
+        !self.ts_row.is_empty()
+    }
+
+    /// Token j of row r (j in `t_off[r]..t_off[r + 1]`): its sparse token index (`ts_*`), None for a dense one.
+    #[inline]
+    pub fn sparse_tok(&self, r: usize, j: usize) -> Option<usize> {
+        if self.ts_row.is_empty() {
+            return None;
+        }
+        let (k0, k1) = (self.ts_row[r] as usize, self.ts_row[r + 1] as usize);
+        let first = self.t_off[r + 1] as usize - (k1 - k0);
+        (j >= first).then(|| k0 + (j - first))
+    }
+
+    /// Sparse token k's non-zeros (columns, values).
+    #[inline]
+    pub fn sparse_nz(&self, k: usize) -> (&[u16], &[f32]) {
+        let (a, b) = (self.ts_off[k] as usize, self.ts_off[k + 1] as usize);
+        (&self.ts_col[a..b], &self.ts_val[a..b])
+    }
+
+    /// The tail's floats with every token dense (`width(seg)` each, in token order): `t_val` itself for a batch without
+    /// sparse tokens.
+    pub fn dense_t_val(&self) -> Vec<f32> {
+        if !self.has_sparse() {
+            return self.t_val.clone();
+        }
+        let width = |s: u16| self.t_segs.iter().find(|t| t.seg == s).map_or(0, |t| t.width);
+        let mut out = Vec::with_capacity(self.t_val.len());
+        let mut vo = 0usize;
+        for r in 0..self.b {
+            for j in self.t_off[r] as usize..self.t_off[r + 1] as usize {
+                let w = width(self.t_seg[j]);
+                let o = out.len();
+                match self.sparse_tok(r, j) {
+                    Some(k) => {
+                        out.resize(o + w, 0.0);
+                        let (c, v) = self.sparse_nz(k);
+                        for (&c, &v) in c.iter().zip(v) {
+                            out[o + c as usize] = v;
+                        }
+                    }
+                    None => {
+                        out.extend_from_slice(&self.t_val[vo..vo + w]);
+                        vo += w;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The batch with its sparse tokens dense (`dense_t_val`; `ts_*` emptied): what a consumer of dense tail floats
+    /// takes (the Python boundary, recorded batches).
+    pub fn densify_tail(&mut self) {
+        if !self.has_sparse() {
+            return;
+        }
+        self.t_val = self.dense_t_val();
+        self.t_sparse = &[];
+        self.ts_row = Vec::new();
+        self.ts_off = Vec::new();
+        self.ts_col = Vec::new();
+        self.ts_val = Vec::new();
+    }
 }
 
 /// Rows of one chunk for one key.
@@ -1254,6 +1336,11 @@ struct LeafBuf {
     t_seg: Vec<u16>,
     t_slot: Vec<u32>,
     t_val: Vec<f32>,
+    /// sparse tokens (docs/az.md 88.6): per row their count, per token its non-zeros' count, the non-zeros
+    ts_n: Vec<u32>,
+    ts_nnz: Vec<u32>,
+    ts_col: Vec<u16>,
+    ts_val: Vec<f32>,
     ov_n: Vec<u32>,
     ov_opt: Vec<i32>,
     ov_tok: Vec<i64>,
@@ -1270,7 +1357,7 @@ impl LeafBuf {
             pointers: G::OPTION_POINTERS,
             head_tokens: G::HEAD_TOKENS,
             max_tail: limit.saturating_sub(G::HEAD_TOKENS),
-            tb: if tails { TailBuf::new(G::TAILS) } else { TailBuf::default() },
+            tb: if tails { TailBuf::with_sparse(G::TAILS, G::SPARSE_SEGS) } else { TailBuf::default() },
             ..Default::default()
         }
     }
@@ -1293,6 +1380,10 @@ impl LeafBuf {
         self.t_seg.clear();
         self.t_slot.clear();
         self.t_val.clear();
+        self.ts_n.clear();
+        self.ts_nnz.clear();
+        self.ts_col.clear();
+        self.ts_val.clear();
         self.ov_n.clear();
         self.ov_opt.clear();
         self.ov_tok.clear();
@@ -1345,7 +1436,7 @@ impl LeafBuf {
     /// elsewhere: a merged tree's encoding of the leaf, docs/search.md 3.16) - by `encode_sparse`'s contract the row
     /// `encode_row` makes, bit for bit (sparse: the pairs appended as its open row; dense: scattered into zeros) -
     /// and, for a game with tails, that encoding's sealed tail. -> as `encode_row`.
-    fn push_pairs(&mut self, idx: &[u32], val: &[f32], f: usize, tail: Option<(&[u16], &[u32], &[f32])>) -> Option<usize> {
+    fn push_pairs(&mut self, idx: &[u32], val: &[f32], f: usize, tail: Option<&TailBuf>) -> Option<usize> {
         if self.sparse {
             self.open = Some(self.xs_idx.len());
             self.xs_idx.extend_from_slice(idx);
@@ -1357,8 +1448,8 @@ impl LeafBuf {
             }
         }
         if self.tails {
-            let (s, l, v) = tail.expect("internal: a shared row of a game with tails without its tail");
-            self.tb.set_sealed(s, l, v);
+            let t = tail.expect("internal: a shared row of a game with tails without its tail");
+            self.tb.copy_from(t);
             return self.over();
         }
         None
@@ -1386,7 +1477,7 @@ impl LeafBuf {
             None if self.sparse => crate::lookahead::obs_state(&self.scratch),
             None => crate::lookahead::obs_state(&self.x[self.x.len() - f..]),
         };
-        crate::lookahead::obs_hash_row(head, f, self.tb.seg(), self.tb.slot(), self.tb.val(), &self.ov_open)
+        crate::lookahead::obs_hash_tail(head, f, &self.tb, &self.ov_open)
     }
     fn zeroed_scratch(&mut self, f: usize) {
         if self.scratch.len() != f {
@@ -1427,6 +1518,12 @@ impl LeafBuf {
             self.t_seg.extend_from_slice(self.tb.seg());
             self.t_slot.extend_from_slice(self.tb.slot());
             self.t_val.extend_from_slice(self.tb.val());
+            if !self.tb.sparse_segs().is_empty() {
+                self.ts_n.push(self.tb.n_sparse() as u32);
+                self.ts_nnz.extend(self.tb.sparse_nz().windows(2).map(|w| w[1] - w[0]));
+                self.ts_col.extend_from_slice(self.tb.sparse_col());
+                self.ts_val.extend_from_slice(self.tb.sparse_val());
+            }
             self.tb.clear();
         }
         if self.pointers {
@@ -1455,7 +1552,7 @@ impl LeafBuf {
         }
     }
     /// Every array's length now: what `rollback` returns the buffer to (docs/search.md 2.18).
-    fn snap(&self) -> [usize; 18] {
+    fn snap(&self) -> [usize; 22] {
         [
             self.x.len(),
             self.player.len(),
@@ -1475,11 +1572,15 @@ impl LeafBuf {
             self.ov_n.len(),
             self.ov_opt.len(),
             self.ov_tok.len(),
+            self.ts_n.len(),
+            self.ts_nnz.len(),
+            self.ts_col.len(),
+            self.ts_val.len(),
         ]
     }
     /// Back to a `snap`: every row (sealed or open, of any kind) added since is dropped - a game that panicked takes
     /// back what it sent this step, whatever it was doing (docs/search.md 2.18). The rows before are untouched.
-    fn rollback(&mut self, s: &[usize; 18]) {
+    fn rollback(&mut self, s: &[usize; 22]) {
         self.x.truncate(s[0]);
         self.player.truncate(s[1]);
         self.n_players.truncate(s[2]);
@@ -1498,6 +1599,10 @@ impl LeafBuf {
         self.ov_n.truncate(s[15]);
         self.ov_opt.truncate(s[16]);
         self.ov_tok.truncate(s[17]);
+        self.ts_n.truncate(s[18]);
+        self.ts_nnz.truncate(s[19]);
+        self.ts_col.truncate(s[20]);
+        self.ts_val.truncate(s[21]);
         // (an open row: its tail, overrides and the sparse scratch row)
         self.open = None;
         self.tb.clear();
@@ -1529,11 +1634,20 @@ impl LeafBuf {
         if self.tails {
             let nt: usize = self.t_nt[local..].iter().map(|&k| k as usize).sum();
             let k = self.t_seg.len() - nt;
-            let w: usize = self.t_seg[k..].iter().map(|&s| self.tb.seg_info(s).map_or(0, |i| i.width)).sum();
+            let w: usize = self.t_seg[k..].iter().filter(|&&s| !self.tb.is_sparse_seg(s)).map(|&s| self.tb.seg_info(s).map_or(0, |i| i.width)).sum();
             self.t_seg.truncate(k);
             self.t_slot.truncate(k);
             self.t_val.truncate(self.t_val.len() - w);
             self.t_nt.truncate(local);
+            if !self.ts_n.is_empty() {
+                let ns: usize = self.ts_n[local..].iter().map(|&k| k as usize).sum();
+                let kk = self.ts_nnz.len() - ns;
+                let nz: usize = self.ts_nnz[kk..].iter().map(|&k| k as usize).sum();
+                self.ts_col.truncate(self.ts_col.len() - nz);
+                self.ts_val.truncate(self.ts_val.len() - nz);
+                self.ts_nnz.truncate(kk);
+                self.ts_n.truncate(local);
+            }
         }
         if self.pointers {
             let no: usize = self.ov_n[local..].iter().map(|&k| k as usize).sum();
@@ -2548,6 +2662,7 @@ impl<G: SearchGame> Driver<G> {
         crate::panic_site::install();
         // R3 (docs/search.md 2.15): a game with tail segments declares a finite row limit
         const { assert!(crate::tail::prefix_segs_ok(G::TAILS, G::PREFIX_SEGS), "PREFIX_SEGS must be the last TAILS segments, ascending (docs/az.md 88)") };
+        const { assert!(crate::tail::prefix_segs_ok(G::TAILS, G::SPARSE_SEGS), "SPARSE_SEGS must be the last TAILS segments, ascending (docs/az.md 88.6)") };
         const { assert!(G::TAILS.is_empty() || (G::MAX_ROW_TOKENS != usize::MAX && G::HEAD_TOKENS > 0 && G::HEAD_TOKENS <= G::MAX_ROW_TOKENS), "a game with TAILS must set a finite MAX_ROW_TOKENS and its HEAD_TOKENS (1 + every segment's head slots, at most MAX_ROW_TOKENS)") };
         if let Some(m) = cfg.max_row_tokens {
             if m > G::MAX_ROW_TOKENS {
@@ -3452,11 +3567,14 @@ pub struct SampleArrays {
     pub ov_opt: Vec<i32>,
     pub ov_tok: Vec<i64>,
     /// Prefix segments (docs/az.md 88; `sample_arrays_prefix` with a game's `PREFIX_SEGS`, else empty): the `t_*`
-    /// arrays hold each row's other tokens, and row r's prefix tokens are the first `p_len[r * K + k]` tokens of store
-    /// `p_store[r]`'s (-1: none) segment list k - `tail::prefix_arrays`' arrays, the stores local to these rows.
+    /// arrays hold each row's other tokens, and row r's segment-k prefix tokens are its runs `pr_off[r * K + k]` ..
+    /// `pr_off[r * K + k + 1]` (`pr_start`: the first token's index in store `p_store[r]`'s (-1: none) list k,
+    /// `pr_len` the tokens) - `tail::prefix_arrays`' arrays, the stores local to these rows.
     pub p_segs: Vec<u16>,
     pub p_store: Vec<i32>,
-    pub p_len: Vec<u32>,
+    pub pr_off: Vec<i64>,
+    pub pr_start: Vec<u32>,
+    pub pr_len: Vec<u32>,
     pub ps_off: Vec<i64>,
     pub ps_slot: Vec<u32>,
     pub ps_nz: Vec<i64>,
@@ -3509,7 +3627,9 @@ pub fn sample_arrays_prefix(recs: &[Record], f: usize, tails: bool, pointers: bo
         ov_tok: Vec::new(),
         p_segs: Vec::new(),
         p_store: Vec::new(),
-        p_len: Vec::new(),
+        pr_off: Vec::new(),
+        pr_start: Vec::new(),
+        pr_len: Vec::new(),
         ps_off: Vec::new(),
         ps_slot: Vec::new(),
         ps_nz: Vec::new(),
@@ -3566,7 +3686,9 @@ pub fn sample_arrays_prefix(recs: &[Record], f: usize, tails: bool, pointers: bo
         let p = crate::tail::prefix_arrays(recs.iter().map(|r| &r.tail), pre.len(), |v| v, |_| false);
         s.p_segs = pre.to_vec();
         s.p_store = p.store;
-        s.p_len = p.len;
+        s.pr_off = p.roff;
+        s.pr_start = p.rstart;
+        s.pr_len = p.rlen;
         s.ps_off = p.off;
         s.ps_slot = p.slot;
         s.ps_nz = p.nz;

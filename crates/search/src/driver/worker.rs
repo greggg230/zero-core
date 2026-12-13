@@ -148,7 +148,7 @@ fn run_chunk<G: SearchGame>(sh: &Shared<G>, g: usize, c: usize, scratch: &mut WS
         let gid = slot.start.or(Some(slot.gid)).filter(|&x| x != NO_GAME);
         let t0 = Instant::now();
         // what this step adds to the chunk's rows and outputs, taken back if the game panics (docs/search.md 2.18)
-        let snaps: Vec<[usize; 18]> = ch.bufs.iter().map(|b| b.snap()).collect();
+        let snaps: Vec<[usize; 22]> = ch.bufs.iter().map(|b| b.snap()).collect();
         let outs = (ch.results.len(), ch.samples.len(), ch.parked.len());
         // a panic inside the game (an engine bug) is caught here, per game, so the message
         // names the game to replay and the chunk's lock is never poisoned
@@ -1003,7 +1003,7 @@ impl<G: SearchGame> RowSink<G> for LeafSink<'_> {
     fn row_tail(&mut self, tail: &TailBuf, ov: &[(u32, i64)]) -> Result<(), String> {
         let b = &mut *self.buf;
         if b.tails {
-            b.tb.set_sealed(tail.seg(), tail.slot(), tail.val());
+            b.tb.copy_from(tail);
             if let Some(cap) = b.over() {
                 RowSink::<G>::pop_row(self);
                 self.over = Some(cap);
@@ -1222,7 +1222,7 @@ fn leaf_obs<'t, G: SearchGame>(sh: &Shared<G>, tree: &'t Tree<G>, node: u32) -> 
 struct ObsRow<'t> {
     idx: &'t [u32],
     val: &'t [f32],
-    tail: Option<(&'t [u16], &'t [u32], &'t [f32])>,
+    tail: Option<&'t TailBuf>,
 }
 
 /// A row of the slot's game passed the row limit (docs/search.md 2.15, 6): the open row and every row the game
@@ -2322,12 +2322,30 @@ fn tail_csr<G: SearchGame>(c: &Counters, chunks: &[MutexGuard<'_, Chunk<G>>], k:
         let (mut rows, mut toks, mut most) = (0u64, 0u64, 0u64);
         bt.t_off.reserve(b + 1);
         bt.t_off.push(0);
+        bt.t_segs = G::TAILS;
+        bt.t_sparse = G::SPARSE_SEGS;
+        if !G::SPARSE_SEGS.is_empty() {
+            bt.ts_row.reserve(b + 1);
+            bt.ts_row.push(0);
+            bt.ts_off.push(0);
+        }
         for ch in chunks {
             let x = &ch.bufs[k];
             assert_eq!(x.t_nt.len(), x.len(), "internal: a network row without its tail count");
             bt.t_seg.extend_from_slice(&x.t_seg);
             bt.t_slot.extend_from_slice(&x.t_slot);
             bt.t_val.extend_from_slice(&x.t_val);
+            if !G::SPARSE_SEGS.is_empty() {
+                assert_eq!(x.ts_n.len(), x.len(), "internal: a network row without its sparse token count");
+                for &ns in &x.ts_n {
+                    bt.ts_row.push(*bt.ts_row.last().unwrap() + ns as i64);
+                }
+                for &nz in &x.ts_nnz {
+                    bt.ts_off.push(*bt.ts_off.last().unwrap() + nz as i64);
+                }
+                bt.ts_col.extend_from_slice(&x.ts_col);
+                bt.ts_val.extend_from_slice(&x.ts_val);
+            }
             for &nt in &x.t_nt {
                 bt.t_off.push(*bt.t_off.last().unwrap() + nt as i64);
                 rows += (nt > 0) as u64;

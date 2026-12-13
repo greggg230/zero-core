@@ -483,7 +483,7 @@ pub struct RowTail {
 
 impl RowTail {
     pub fn new<G: SearchGame>() -> RowTail {
-        RowTail { tb: TailBuf::new(G::TAILS), ov: Vec::new() }
+        RowTail { tb: TailBuf::with_sparse(G::TAILS, G::SPARSE_SEGS), ov: Vec::new() }
     }
 }
 
@@ -719,6 +719,14 @@ pub fn obs_hash_row(head: (u64, u64), n: usize, seg: &[u16], slot: &[u32], val: 
     obs_finish(a, b, n)
 }
 
+/// `obs_hash_row` of a sealed `TailBuf`'s row (its sparse tokens read as their dense floats: the same key,
+/// docs/az.md 88.6).
+pub fn obs_hash_tail(head: (u64, u64), n: usize, tail: &TailBuf, ov: &[(u32, i64)]) -> u128 {
+    let (mut a, mut b) = head;
+    tail.mix(&mut a, &mut b, ov);
+    obs_finish(a, b, n)
+}
+
 /// A lookahead row (docs/search.md 2.15): `encode(viewer)` into `x` (zeroed) for a game without tails or pointer
 /// overrides (the path of before, `rt` untouched); otherwise `encode_row` into `x` with its tail sealed into `rt.tb`
 /// and, for a row with options `opts` (`viewer`'s legal actions), its overrides against them into `rt.ov`, checked
@@ -745,7 +753,7 @@ pub fn look_key<G: SearchGame>(x: &[f32], rt: &RowTail) -> u128 {
     if !has_rows::<G>() {
         return obs_hash(x);
     }
-    obs_hash_row(obs_state(x), x.len(), rt.tb.seg(), rt.tb.slot(), rt.tb.val(), &rt.ov)
+    obs_hash_tail(obs_state(x), x.len(), &rt.tb, &rt.ov)
 }
 
 /// The first index of the largest prior (Python's `max(range(n), key=p.__getitem__)`).

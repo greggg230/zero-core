@@ -314,22 +314,18 @@ def varlen_feeds(rows, sizes=None):
          'ov_off': z if o is None else o.off.astype(np.int64),
          'ov_opt': e if o is None else o.opt.astype(np.int32),
          'ov_seg': ov[0], 'ov_col': ov[1], 'ov_slot_hi': ov[2], 'ov_slot_lo': ov[3]}
+    if sizes is not None and sizes.get('memory'):
+        # (docs/az.md 88: a memory network's memory tokens apart from the tail, every one fed as new - `memory_feeds`)
+        f.update(memory_feeds(t, B, sizes))
     if sizes is not None and 'presence' in sizes:
         # (the static graph's t_cap, docs/az.md 67: its length the most tokens of a row - head positions present by the
         # metadata's flags plus the row's tail tokens - rounded up to the metadata's t_align, as a GPU feeder does)
         from .onnx_export import static_t
         ntail = np.diff(f['t_off'])
         if sizes.get('memory'):
-            # (docs/az.md 88: a row's memory tokens apart - `mem_cap` their most in a row (at least 1), rounded up to
-            # t_align as T is; the fixed graph's `tk_cap` the batch's trunk tail tokens (at least 1))
-            ism = np.isin(f['t_seg'].astype(np.int64), sizes['memory'])
-            rowt = np.repeat(np.arange(B), ntail)
-            nm = np.bincount(rowt[ism], minlength=B)
-            ntail = ntail - nm
+            # (docs/az.md 88: `mem_cap` a row's most memory references (at least 1), rounded up to t_align as T is)
             a = max(1, int(sizes.get('t_align', 1)))
-            f['mem_cap'] = np.zeros(-(-max(1, int(nm.max(initial=0))) // a) * a, np.int32)
-            if sizes.get('fixed'):
-                f['tk_cap'] = np.zeros(max(1, int(ntail.sum())), np.int32)
+            f['mem_cap'] = np.zeros(-(-max(1, int(np.diff(f['m_off']).max(initial=0))) // a) * a, np.int32)
         n = presence_sparse(rows, sizes['presence']).sum(1) + ntail
         T = static_t(n, sizes.get('t_align', 1))
         f['t_cap'] = np.zeros(T, np.int32)
@@ -346,15 +342,75 @@ def varlen_feeds(rows, sizes=None):
                 if hit.any():
                     mr = max(mr, int(np.bincount(r[hit], minlength=B).max()))
             f['m_cap'] = np.zeros(mr, np.int32)
-        if B * (T + len(sizes['presence']) + 1 + len(f.get('mem_cap', ())) + 1) + len(f['t_seg']) + 1 > INT32_MAX:
+        if B * (T + len(sizes['presence']) + 1) + len(f['t_seg']) + 1 > INT32_MAX:
             raise ValueError(f'a piece of {B} rows padded to {T} tokens: places of the static graph pass 2^31')
     if sizes is not None:
         m = int32_bound(B, len(rows.xs_idx), rows.F, sizes['actions'], sizes['tail_width'], f['t_off'],
                         len(f['t_seg']), len(f['t_val']), len(f['opt_action']), len(f['ov_opt']))
+        if 'm_off' in f:
+            # (docs/az.md 88: the memory's places B (M + 1), its references and rows NM + 1, NC + NN + 2)
+            m = max(m, B * (int(np.diff(f['m_off']).max(initial=0)) + 1 + len(f.get('mem_cap', ()))),
+                    len(f['m_ref']) + 1, len(f['mc_kv']) + len(f['mn_seg']) + 2)
         if m > INT32_MAX:
             raise ValueError(f'a piece of {B} rows whose integers could reach {m} in the graph: zero-onnx/2 keeps every '
                              f'integer below 2^31 (docs/az.md 46.2; smaller pieces)')
     return f
+
+
+def memory_feeds(t, B, sizes):
+    """A memory network's memory inputs (docs/az.md 88; `onnx_export`'s "Memory networks") for a tail `t` (rows.Tail,
+    or None) of B rows, every memory token fed as new (`mn_*`; `mc_kv` empty; each row's references its own tokens, in
+    the tail's order) and the tail's `t_*` its trunk tokens only -> {t_off, t_seg, t_slot_hi, t_slot_lo, t_val, mn_seg,
+    mn_slot_hi, mn_slot_lo, mn_val, mc_kv, m_off, m_ref}. The feeder's part of R5 (the graph cannot see a row's order):
+    a row whose memory tokens are not after its trunk tokens or not strictly ascending by (segment, slot) gets a
+    reference of -1, which the graph refuses on that row - as zero_worker does."""
+    from .onnx_export import slot_pieces
+    WM, KV = int(sizes['mem_width']), int(sizes['mem_kv'])
+    e32 = np.zeros(0, np.int32)
+    if t is None or t.NT == 0:
+        z = np.zeros(B + 1, np.int64)
+        return {'mn_seg': e32, 'mn_slot_hi': e32, 'mn_slot_lo': e32, 'mn_val': np.zeros((0, WM), np.float32),
+                'mc_kv': np.zeros((0, KV), np.float32), 'm_off': z, 'm_ref': np.zeros(0, np.int64)}
+    seg = t.seg.astype(np.int64)
+    slot = t.slot.astype(np.int64)
+    n = t.counts()
+    rowt = np.repeat(np.arange(B), n)
+    ism = np.isin(seg, np.asarray(sizes['memory'], np.int64))
+    tw = t.tok_width().astype(np.int64)
+    vo = t.voff()
+    val = np.asarray(t.val, np.float32)
+    keep = ~ism
+    out = {'t_off': np.concatenate([[0], np.cumsum(np.bincount(rowt[keep], minlength=B))]).astype(np.int64),
+           't_seg': seg[keep].astype(np.int32), 't_val': val[np.repeat(keep, tw)]}
+    out['t_slot_hi'], out['t_slot_lo'] = slot_pieces(slot[keep])
+    im = np.flatnonzero(ism)
+    hi, lo = slot_pieces(slot[im])
+    ar = np.arange(WM)
+    fidx = vo[im][:, None] + ar[None, :]
+    inw = ar[None, :] < tw[im][:, None]
+    mv = np.where(inw, val[np.clip(fidx, 0, max(len(val) - 1, 0))] if len(val) else 0.0, 0.0).astype(np.float32)
+    # (R5 on the memory part: within a row, no trunk token after a memory token, the memory tokens' (seg, slot) ascending)
+    same = np.zeros(len(seg), bool)
+    same[1:] = rowt[1:] == rowt[:-1]
+    key = seg * (1 << 32) + slot
+    badtok = np.zeros(len(seg), bool)
+    badtok[1:] = same[1:] & ism[:-1] & (~ism[1:] | (key[1:] <= key[:-1]))
+    bad = np.zeros(B, bool)
+    bad[rowt[badtok]] = True
+    mrow = rowt[im]
+    cnt = np.bincount(mrow, minlength=B) + bad
+    ref = np.arange(len(im), dtype=np.int64)
+    if bad.any():
+        parts, o = [], 0
+        for r in range(B):
+            k = int(cnt[r] - bad[r])
+            parts.append(np.concatenate([[-1] if bad[r] else [], ref[o:o + k]]).astype(np.int64))
+            o += k
+        ref = np.concatenate(parts)
+    out.update({'mn_seg': seg[im].astype(np.int32), 'mn_slot_hi': hi, 'mn_slot_lo': lo, 'mn_val': mv.reshape(len(im), WM),
+                'mc_kv': np.zeros((0, KV), np.float32),
+                'm_off': np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64), 'm_ref': ref})
+    return out
 
 
 def graph_sizes(sess):
@@ -371,10 +427,15 @@ def graph_sizes(sess):
         if m.get('fixed') == '1':
             out['fixed'] = True
             out['runs'] = json.loads(m['runs'])
-        if m.get('memory'):
-            # (docs/az.md 88: a memory network's static / fixed graph - T counts a row's head and trunk tail tokens, its
-            # memory tokens `mem_cap`, the fixed graph's trunk tail tokens `tk_cap`)
-            out['memory'] = [int(j) for j in json.loads(m['memory'])['segments']]
+    if m.get('memory'):
+        # (docs/az.md 88: a memory network's - its memory tokens fed apart from the tail, `memory_feeds`; a static /
+        # fixed graph's T a row's head and trunk tail tokens, `mem_cap` its memory references)
+        mm = json.loads(m['memory'])
+        if mm.get('version') != 2:
+            raise ValueError(f'a memory graph of interface version {mm.get("version")} (this zero-core feeds 2: re-export)')
+        out['memory'] = [int(j) for j in mm['segments']]
+        out['mem_width'] = int(mm['width'])
+        out['mem_kv'] = int(mm['kv'])
     return out
 
 
@@ -416,7 +477,7 @@ def run_chunked(sess, rows, chunk=64, packing=None, pidx=None):
     outs = None
     for a in range(0, rows.B, chunk):
         idx = order[a:a + chunk]
-        o = sess.run(None, feeds(rows.take(idx), packing, pidx, v2=v2))
+        o = sess.run(None, feeds(rows.take(idx), packing, pidx, v2=v2))[:5]   # (not a memory network's `mn_kv`)
         if outs is None:
             outs = [np.empty((rows.B,) + v.shape[1:], v.dtype) for v in o]
         for dst, v in zip(outs, o):

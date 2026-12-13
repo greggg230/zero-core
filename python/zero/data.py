@@ -88,14 +88,19 @@ loads them as `Window.tail` / `Window.ov` and refuses shards of other tail segme
 window for a network without them refuses a shard with any tail token or override (R11: never a silent drop).
 
 Shard format v3 (prefix segments, docs/az.md 88: a game with `prefix_segs`, its history): format v2 with the rows'
-prefix-segment tokens kept once per seat's store (`x_version` 3: older readers refuse it - they would drop those
-tokens), meta `p_segs` after `max_row_tokens`, and after `ov_tok` the members `p_store` int32 [N], `p_len` uint32
-[N * K], `ps_off` int64, `ps_slot` uint32, `ps_nnz` uint16 (each store token's count of non-zero floats), `ps_col`
-uint16, `ps_val` float16 (zero/rows.py's format, its `ps_nz` offsets as counts; canonical stores, a value whose float16
-is +0 dropped). `t_*` hold each row's other tokens, their floats sparse too (docs/az.md 88.2): `t_ptr`, `t_seg`,
-`t_slot` as in v2, then `t_nnz` uint16 [NT] (each token's count of non-zero floats), `t_col` uint16 (their columns) and
-`t_val` float16 (the floats whose float16 bits are not 0, not each token's dense floats). The window keeps both as they
-are (`rows.PTail` of an `rows.STail` and a `rows.Prefix`): `Window.tail.take(idx)` gives full dense rows,
+prefix-segment tokens kept once per seat's store, each row taking runs of each of its store's lists (`x_version` 3:
+older readers refuse it - they would drop those tokens), meta `p_segs` after `max_row_tokens`, the own tokens' and the
+stores' floats packed (`rows.pack_floats`: per token `n1` its floats exactly 1.0, stored without a value, and `n2` the
+others; the columns - each token's ones, then its others, each part ascending - as delta bytes in uint8, a delta d being
+d // 255 bytes 255 then d % 255; the others' values float16 - the floats whose float16 bits are not 0) and the counts
+narrow (`rows.narrow_uint`: the narrowest of uint8 / 16 / 32 / 64 holding the shard's values). The members after `aux`:
+`t_ptr` int64 [N+1], `t_seg` uint16, `t_slot` (narrow uint), `t_n1`, `t_n2` [NT], `t_col` uint8, `t_val` float16, `ov_ptr`,
+`ov_opt`, `ov_tok` as in v2, then `p_store` (narrowest int8 .. int64 [N], -1: none), `pr_n` [N * K] (each row's runs of
+each segment, row-major), `pr_start` [NR] (a run's first token in its store's list), `pr_len` [NR], `ps_n` [S * K]
+(each store's list lengths), `ps_dslot` [NS] (the slots: each list's first, then each minus the one
+before, zigzag: `rows.delta_slots`), `ps_n1`, `ps_n2` [NS], `ps_col` uint8, `ps_val` float16 (stores canonical,
+`rows.Prefix.take`; a value whose float16 is +0 dropped). The window keeps them unpacked (`rows.PTail` of an
+`rows.STail` and a `rows.Prefix`, ones as float16 1.0): `Window.tail.take(idx)` gives full dense rows,
 `Window.batch(tokens=...)` gives the memory tokens sparse (`out['mem']`, `rows.memory_mem`) without dense memory on the
 host.
 """
@@ -126,8 +131,8 @@ X_VERSION_PREFIX = 3              # ... of a shard with prefix stores (a game wi
 X_VERSION_MAX = 3                 # the newest version this build reads (R7: a newer one is refused)
 X_SPARSE_KEYS = ('x_ptr', 'x_idx', 'x_val')
 ROW_KEYS = ('t_ptr', 't_seg', 't_slot', 't_val', 'ov_ptr', 'ov_opt', 'ov_tok')    # format v2's members
-ROW_KEYS_V3 = ('t_ptr', 't_seg', 't_slot', 't_nnz', 't_col', 't_val', 'ov_ptr', 'ov_opt', 'ov_tok')   # format v3's
-PREFIX_KEYS = ('p_store', 'p_len', 'ps_off', 'ps_slot', 'ps_nnz', 'ps_col', 'ps_val')    # format v3's (+ meta p_segs)
+ROW_KEYS_V3 = R.SHARD_OWN_KEYS + ('ov_ptr', 'ov_opt', 'ov_tok')   # format v3's
+PREFIX_KEYS = R.SHARD_PREFIX_KEYS                                  # format v3's (+ meta p_segs)
 
 
 def shard_format(cfg, info=None):
@@ -272,7 +277,8 @@ def compact_rows(s, meta):
     out = {**t, **o}
     if meta.get('p_segs'):
         # format v3 (docs/az.md 88): the rows' stores, canonical (`Prefix.take`: the order of their first row, each list
-        # cut to the most a row takes), their values float16 (a +0 after the cast dropped) - the native worker's bytes
+        # cut to the tokens the rows take), their values float16 (a +0 after the cast dropped), the floats packed and
+        # the counts narrow - the native worker's bytes
         segs = [int(x) for x in meta['p_segs']]
         if 'p_store' in s:
             if [int(x) for x in s['p_segs']] != segs:
@@ -280,14 +286,9 @@ def compact_rows(s, meta):
             pre = R.Prefix.from_arrays(s, None)
         else:                                       # (samples without stores: their rows' full tails in t_*)
             pre = R.Prefix.empty(N, segs, None)
-        ps = pre.take(np.arange(N)).cast(np.float16).arrays(with_segs=False)
+        ps = pre.take(np.arange(N)).cast(np.float16).shard_arrays()
         own = R.STail.of(R.Tail(out['t_ptr'], out['t_seg'], out['t_slot'], out['t_val'], shard_widths(meta)))
-        out = {**own.shard_arrays(), **o}
-        cnt = np.diff(ps.pop('ps_nz'))
-        if len(cnt) and int(cnt.max()) > 0xffff:
-            raise ValueError(f'a store token of {int(cnt.max())} non-zero floats (a shard counts them in uint16)')
-        out.update(p_store=ps['p_store'], p_len=ps['p_len'].astype(np.uint32), ps_off=ps['ps_off'],
-                   ps_slot=ps['ps_slot'], ps_nnz=cnt.astype(np.uint16), ps_col=ps['ps_col'], ps_val=ps['ps_val'])
+        out = {**own.shard_arrays(), **o, **ps}
     elif 'p_store' in s:
         raise ValueError('samples with prefix stores for a shard whose meta declares no prefix segments (p_segs)')
     return out
@@ -404,9 +405,8 @@ def shard_tail(p, widths=None):
 
 
 def shard_prefix(p, widths, p_segs):
-    """A v3 shard's stores (`ps_nnz` counts: `rows.Prefix`'s `ps_nz` offsets) as a `rows.Prefix`."""
-    nz = np.concatenate([np.zeros(1, np.int64), np.cumsum(np.asarray(p['ps_nnz']).astype(np.int64))])
-    return R.Prefix(p_segs, p['p_store'], p['p_len'], p['ps_off'], p['ps_slot'], nz, p['ps_col'], p['ps_val'], widths)
+    """A v3 shard's stores (counts, packed floats) as a `rows.Prefix`."""
+    return R.Prefix.from_shard(p, widths, p_segs)
 
 
 def shard_features(path, rows=None, F=None, head_only=False):

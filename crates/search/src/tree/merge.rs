@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::lookahead::{obs_hash_row, obs_hash_sparse, obs_state_sparse};
+use crate::lookahead::{obs_hash_sparse, obs_hash_tail, obs_state_sparse};
 use crate::tail::TailBuf;
 
 /// A node's key in the observation map: (`obs_hash` of the viewer's features, `sig_hash` of the decider and -
@@ -188,9 +188,9 @@ impl<G: SearchGame> Tree<G> {
 
     /// `leaf_obs`'s tail tokens (docs/search.md 2.15): the sealed (seg, slot, floats) of the same encoding, empty for
     /// a game without tail segments; None when `leaf_obs` is.
-    pub fn leaf_obs_tail(&self, node: u32) -> Option<(&[u16], &[u32], &[f32])> {
+    pub fn leaf_obs_tail(&self, node: u32) -> Option<&TailBuf> {
         match &self.merge {
-            Some(m) if m.enc_node == node && node != NIL => Some((m.tail.seg(), m.tail.slot(), m.tail.val())),
+            Some(m) if m.enc_node == node && node != NIL => Some(&m.tail),
             _ => None,
         }
     }
@@ -272,7 +272,7 @@ impl<G: SearchGame> Tree<G> {
             // (docs/search.md 2.15: the key covers the tail and, at the viewer's own decision, its overrides - the
             // same key as the driver's evaluation cache, K3)
             if m.tail.segs().len() != G::TAILS.len() {
-                m.tail = TailBuf::new(G::TAILS);
+                m.tail = TailBuf::with_sparse(G::TAILS, G::SPARSE_SEGS);
             }
             m.tail.clear();
             g.encode_row(viewer, &mut m.dense, &mut m.tail);
@@ -282,7 +282,7 @@ impl<G: SearchGame> Tree<G> {
             if G::OPTION_POINTERS && p == viewer && !acts.is_empty() {
                 g.option_overrides(viewer, acts, &mut m.ov);
             }
-            obs_hash_row(obs_state_sparse(&m.idx, &m.val), G::NUM_FEATURES, m.tail.seg(), m.tail.slot(), m.tail.val(), &m.ov)
+            obs_hash_tail(obs_state_sparse(&m.idx, &m.val), G::NUM_FEATURES, &m.tail, &m.ov)
         };
         m.count.encodes += 1;
         (h, sig_hash(&[], p, if p == viewer { acts } else { &[] }))

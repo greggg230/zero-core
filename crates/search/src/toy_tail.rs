@@ -75,6 +75,12 @@ const fn xseg(seg: u16, name: &'static str) -> TailSeg {
 }
 /// `toy_tail_hist`'s tail segments (module docs): toy_tail's, then the prefix segments `moves` and `markh`.
 pub const HIST: usize = 1;
+/// `toy_tail_hist` with its rows' history tokens dense in the driver's batches (`SPARSE_SEGS` empty: the reference of
+/// the sparse batches, docs/az.md 88.6); the same game otherwise.
+pub const HIST_DENSE: usize = 2;
+const fn is_hist(x: usize) -> bool {
+    x == HIST || x == HIST_DENSE
+}
 pub const SEG_MOVES: u16 = 2;
 pub const SEG_MARKH: u16 = 3;
 pub static HIST_TAILS: [TailSeg; 4] = [
@@ -132,6 +138,7 @@ struct Item {
 pub type TailGame = TailGameOf<0>;
 pub type TailWideGame = TailGameOf<WIDE_EXTRA>;
 pub type TailHistGame = TailGameOf<HIST>;
+pub type TailHistDenseGame = TailGameOf<HIST_DENSE>;
 
 #[derive(Clone, Debug)]
 pub struct TailGameOf<const X: usize> {
@@ -173,7 +180,7 @@ impl<const X: usize> TailGameOf<X> {
         1 + self.rng.below(9) as u8
     }
     fn end_turn(&mut self, add: bool) {
-        if X == HIST {
+        if is_hist(X) {
             self.hist.push((self.last, self.cur));
         }
         self.moves += 1;
@@ -204,15 +211,16 @@ impl<const X: usize> TailGameOf<X> {
 
 impl<const X: usize> SearchGame for TailGameOf<X> {
     type Spec = TailSpec;
-    const NAME: &'static str = if X == 0 { "toy_tail" } else if X == HIST { "toy_tail_hist" } else { "toy_tail_wide" };
+    const NAME: &'static str = if X == 0 { "toy_tail" } else if is_hist(X) { "toy_tail_hist" } else { "toy_tail_wide" };
     const NUM_ACTIONS: usize = NUM_ACTIONS;
     const NUM_FEATURES: usize = NUM_FEATURES;
     const MIN_PLAYERS: usize = 2;
     const MAX_PLAYERS: usize = 2;
-    const TAILS: &'static [TailSeg] = if X == 0 { &TAILS } else if X == HIST { &HIST_TAILS } else { &WIDE_TAILS };
-    const PREFIX_SEGS: &'static [u16] = if X == HIST { &[SEG_MOVES, SEG_MARKH] } else { &[] };
+    const TAILS: &'static [TailSeg] = if X == 0 { &TAILS } else if is_hist(X) { &HIST_TAILS } else { &WIDE_TAILS };
+    const PREFIX_SEGS: &'static [u16] = if is_hist(X) { &[SEG_MOVES, SEG_MARKH] } else { &[] };
+    const SPARSE_SEGS: &'static [u16] = if X == HIST_DENSE { &[] } else { Self::PREFIX_SEGS };
     const OPTION_POINTERS: bool = true;
-    const MAX_ROW_TOKENS: usize = if X == 0 { 64 } else if X == HIST { 160 } else { 96 };
+    const MAX_ROW_TOKENS: usize = if X == 0 { 64 } else if is_hist(X) { 160 } else { 96 };
     const HEAD_TOKENS: usize = 1 + HEAD;
 
     fn parse_spec(json: &str) -> Result<TailSpec, String> {
@@ -238,7 +246,7 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
         let mut rng = Rng::new(seed);
         let items = (0..spec.items0).map(|_| Item { value: 1 + rng.below(9) as u8, mark: 0, mev: 0 }).collect();
         let contest = (spec.episodes > 1).then(|| Box::new(Contest { spec: spec.clone(), played: 0, points: [0.0; 2] }));
-        const { assert!(X == 0 || X == WIDE_EXTRA || X == HIST, "toy_tail: X is 0, HIST or WIDE_EXTRA") };
+        const { assert!(X == 0 || X == WIDE_EXTRA || is_hist(X), "toy_tail: X is 0, HIST, HIST_DENSE or WIDE_EXTRA") };
         Ok(Self { items, scores: [0; 2], moves: 0, max_moves: spec.max_moves, cur: 0, page: 0, adds: [false; 2], over: false, rng, forced: Vec::new(), contest, hist: Vec::new(), markh: Vec::new(), last: 0 })
     }
 
@@ -305,7 +313,7 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
             A_MARK => {
                 let c = self.cur + 1;
                 self.items.last_mut().unwrap().mark = c;
-                if X == HIST {
+                if is_hist(X) {
                     self.markh.push((self.cur, false));
                     self.items.last_mut().unwrap().mev = self.markh.len() as u16;
                 }
@@ -377,13 +385,11 @@ impl<const X: usize> SearchGame for TailGameOf<X> {
                 t[2] = (it.mark == viewer as u8 + 1) as u8 as f32;
             }
         }
-        if X == HIST {
-            // (toy_tail_hist: the history, module docs)
+        if is_hist(X) {
+            // (toy_tail_hist: the history, module docs; a move's token given by its floats - `token_sparse`, a 0.0
+            // dropped - the marks' written dense)
             for (k, &(a, by)) in self.hist.iter().enumerate() {
-                let t = tail.token(SEG_MOVES, k as u32);
-                t[0] = 1.0;
-                t[1] = a as f32 / 16.0;
-                t[2] = (by as usize == viewer) as u8 as f32;
+                tail.token_sparse(SEG_MOVES, k as u32, &[0, 1, 2], &[1.0, a as f32 / 16.0, (by as usize == viewer) as u8 as f32]);
             }
             for (k, &(by, taken)) in self.markh.iter().enumerate() {
                 let t = tail.token(SEG_MARKH, k as u32);

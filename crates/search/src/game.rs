@@ -96,6 +96,11 @@ pub trait SearchGame: Clone + Send + Sync + 'static {
     /// game hold append-only (a game's history) - the driver keeps them once per seat and game (`tail::PrefixDedup`)
     /// and its samples reference them (`p_store` / `p_len` / `ps_*`). Default: none - every path the path of before.
     const PREFIX_SEGS: &'static [u16] = &[];
+    /// Sparse segments (docs/az.md 88.6): tail segments (the last of `TAILS`, ascending) whose tokens the driver's
+    /// network rows carry as their non-zero floats (`TailBuf::with_sparse`, `Batch::ts_*`) instead of dense: a game's
+    /// history, mostly zeros. The rows' content is unchanged (every key, sample and answer the same). Default: the
+    /// prefix segments (memory ones, docs/az.md 88.3); none for a game without them - every path the path of before.
+    const SPARSE_SEGS: &'static [u16] = Self::PREFIX_SEGS;
     /// The rows carry pointer overrides (`option_overrides`). Default false.
     const OPTION_POINTERS: bool = false;
     /// A row's capacity 1 + Σ head slots + its tail tokens may not pass this (docs/search.md 2.15). Required finite

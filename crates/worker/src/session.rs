@@ -38,6 +38,7 @@ use zero_search::MAX_SEATS;
 
 use crate::eval::{answer, Answer, Evaluator, Expect, CHUNK};
 use crate::gpu::{luid_hex, Adapter};
+use crate::memcache::{MemCache, MemFeeds, MemSpec};
 
 // ------------------------------------------------------------------------------------------------------------
 // providers and devices
@@ -832,6 +833,9 @@ pub fn expect_of(meta: &[(String, String)], path: &Path, games: &[crate::GameEnt
 /// slot and override token in int32 pieces (`varlen_piece`).
 pub const VARLEN_INPUTS: [&str; 13] = ["opt_off", "opt_action", "t_off", "t_seg", "t_slot_hi", "t_slot_lo", "t_val", "ov_off", "ov_opt", "ov_seg", "ov_col", "ov_slot_hi", "ov_slot_lo"];
 
+/// A memory network's memory inputs (zero-core docs/az.md 88; `memcache`).
+pub const MEM_KV_INPUTS: [&str; 7] = ["mn_seg", "mn_slot_hi", "mn_slot_lo", "mn_val", "mc_kv", "m_off", "m_ref"];
+
 /// A zero-onnx/2 graph's tail segments' widths by segment index (0: not a tail segment) from its metadata (`tails`
 /// [[segment, name, width, head slots], ...]), checked against the game's (`Expect::tails`, `option_pointers`); None
 /// for a zero-onnx/1 graph, which a game with tail segments or pointer overrides refuses (its rows would be dropped).
@@ -876,42 +880,29 @@ pub struct StaticTokens {
     /// The fixed graph's (metadata `fixed` 1, zero-core docs/az.md 79): the runs of features [lo, hi) it reads a row's
     /// non-zeros in (metadata `runs`); empty for the static graph.
     pub runs: Vec<(usize, usize)>,
-    /// A memory network's memory segments (zero-core docs/az.md 88: metadata `memory`'s `segments`; empty without):
-    /// their tail tokens count in no row's T but in the graph's `mem_cap` (and the fixed graph's `tk_cap` the others).
-    pub memory: Vec<i32>,
 }
 
 impl StaticTokens {
-    /// A piece's T (`t_cap`'s length): the most tokens of its rows (head + tail; a memory network's trunk tail only, the
-    /// piece's tail segments `t_seg`), at least 2, rounded up to `align`.
-    pub fn t_for(&self, b: &Batch, idx: &[usize], t_off: &[i64], t_seg: &[i32], align: usize) -> usize {
+    /// A piece's T (`t_cap`'s length): the most tokens of its rows (head + tail - a memory network's tail holds its trunk
+    /// tokens only, zero-core docs/az.md 88), at least 2, rounded up to `align`.
+    pub fn t_for(&self, b: &Batch, idx: &[usize], t_off: &[i64], align: usize) -> usize {
         let mut most = 2usize;
         for (k, &r) in idx.iter().enumerate() {
             let (lo, hi) = (b.xs_off[r] as usize, b.xs_off[r + 1] as usize);
             let heads = self.always + (lo..hi).filter(|&j| self.flag.get(b.xs_idx[j] as usize).copied().unwrap_or(false) && b.xs_val[j] > 0.5).count();
             let (a, z) = (t_off[k] as usize, t_off[k + 1] as usize);
-            let tail = (z - a) - t_seg[a..z].iter().filter(|s| self.memory.contains(s)).count();
-            most = most.max(heads + tail);
+            most = most.max(heads + (z - a));
         }
         let a = align.max(1);
         most.div_ceil(a) * a
     }
 
-    /// A memory network's capacities for a piece (zero-core docs/az.md 88): (`mem_cap`'s length - its rows' most memory
-    /// tokens, at least 1, rounded up to `align` -, its trunk tail tokens); (0, 0) for a network without memory.
-    pub fn mem_caps(&self, t_off: &[i64], t_seg: &[i32], align: usize) -> (usize, usize) {
-        if self.memory.is_empty() {
-            return (0, 0);
-        }
-        let (mut most, mut nk) = (1usize, 0usize);
-        for w in t_off.windows(2) {
-            let (a, z) = (w[0] as usize, w[1] as usize);
-            let m = t_seg[a..z].iter().filter(|s| self.memory.contains(s)).count();
-            most = most.max(m);
-            nk += (z - a) - m;
-        }
+    /// A memory network's `mem_cap` length for a piece (zero-core docs/az.md 88): its rows' most memory references (the
+    /// feeds' `m_off`), at least 1, rounded up to `align`.
+    pub fn mem_cap(m_off: &[i64], align: usize) -> usize {
+        let most = m_off.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0).max(1);
         let a = align.max(1);
-        (most.div_ceil(a) * a, nk)
+        most.div_ceil(a) * a
     }
 
     /// The fixed graph's tokens (not the static graph's).
@@ -979,7 +970,7 @@ pub fn static_of(meta: &[(String, String)], path: &Path, features: usize) -> Res
             Err(_) => always += 1,
         }
     }
-    Ok(Some(StaticTokens { always, flag, n_tok: pres.len() + 1, runs, memory: memory_of(meta, path)? }))
+    Ok(Some(StaticTokens { always, flag, n_tok: pres.len() + 1, runs }))
 }
 
 /// A graph's memory segments (zero-core docs/az.md 88: metadata `memory` {"segments": [...], ...}); empty without.
@@ -1026,20 +1017,22 @@ fn check_graph(s: &Session, meta: &[(String, String)], path: &Path, want: &Expec
     } else {
         &[]
     };
-    // (a memory network's static / fixed graph: its memory capacities, zero-core docs/az.md 88)
-    let mem: &[&str] = if stat.is_empty() || get("memory").is_none() {
-        &[]
-    } else if get("fixed") == Some("1") {
-        &["mem_cap", "tk_cap"]
-    } else {
-        &["mem_cap"]
+    // (a memory network's: its memory inputs, and a static / fixed graph's capacity `mem_cap`, zero-core docs/az.md 88)
+    let mem: &[&str] = match (get("memory").is_some(), stat.is_empty()) {
+        (false, _) => &[],
+        (true, true) => &MEM_KV_INPUTS,
+        (true, false) => &["mem_cap", "mn_seg", "mn_slot_hi", "mn_slot_lo", "mn_val", "mc_kv", "m_off", "m_ref"],
     };
     for name in ["x_ptr", "x_idx", "x_val", "n_players", "belief"].iter().chain(more).chain(stat).chain(mem) {
         if !s.inputs().iter().any(|i| i.name() == *name) {
             return Err(format!("{}: no input {name:?}", path.display()));
         }
     }
-    let outs: &[&str] = if v2 { &["policy", "value", "margin", "aux", "refused"] } else { &["policy", "value", "margin", "aux"] };
+    let outs: &[&str] = match (v2, get("memory").is_some()) {
+        (true, true) => &["policy", "value", "margin", "aux", "refused", "mn_kv"],
+        (true, false) => &["policy", "value", "margin", "aux", "refused"],
+        _ => &["policy", "value", "margin", "aux"],
+    };
     for name in outs {
         if !s.outputs().iter().any(|o| o.name() == *name) {
             return Err(format!("{}: no output {name:?}", path.display()));
@@ -1087,6 +1080,8 @@ pub struct InferenceSession {
     /// A static graph on CUDA with `ZERO_WORKER_CUDA_GRAPHS=1`: its fixed-shape buckets, each a captured CUDA graph
     /// (`cudagraph`, docs/az.md 78 WIP).
     pub graphs: Option<crate::cudagraph::Cache>,
+    /// A memory network's (zero-core docs/az.md 88): its memory interface and keys / values cache (`memcache`).
+    pub mem: Option<(MemSpec, MemCache)>,
 }
 
 /// The value fed to a fast graph's optional input `t_align` (zero-core docs/az.md 66: its padded rows' token axis a
@@ -1122,6 +1117,9 @@ fn same_bits(a: &Answer, b: &Answer) -> bool {
 }
 
 fn answer_all(s: &mut InferenceSession, r: &crate::selftest::Reference) -> Result<Answer, String> {
+    // (a memory network's cache starts empty on every pass: two passes run the same calls - the determinism check - and
+    // the job's batches never meet the self-test's rows)
+    s.clear_memory_cache();
     let mut got = Answer::default();
     for b in &r.batches {
         let a = s.evaluate_batch(b)?;
@@ -1204,9 +1202,9 @@ fn graph_session(rt: &Runtime, ord: u32, threads: usize, path: &Path, caps: &cra
     sb = sb.with_intra_op_spinning(false).map_err(oerr)?;
     sb = sb.with_memory_pattern(false).map_err(oerr)?;
     sb = sb.with_deterministic_compute(true).map_err(oerr)?;
-    for (k, v) in [("B", caps.b), ("nnz", caps.nnz), ("K", caps.k), ("NT", caps.nt), ("L", caps.l), ("NO", caps.no), ("T", caps.t), ("S", caps.s), ("MR", caps.mr), ("MEM", caps.mem), ("NK", caps.nk)] {
-        // (S and MR the fixed graph's only; MEM a memory network's, NK its fixed graph's: zero-core docs/az.md 88)
-        if v > 0 || !matches!(k, "S" | "MR" | "MEM" | "NK") {
+    for (k, v) in [("B", caps.b), ("nnz", caps.nnz), ("K", caps.k), ("NT", caps.nt), ("L", caps.l), ("NO", caps.no), ("T", caps.t), ("S", caps.s), ("MR", caps.mr), ("MEM", caps.mem), ("NN", caps.nn), ("NC", caps.nc), ("NM", caps.nm)] {
+        // (S and MR the fixed graph's only; MEM, NN, NC, NM a memory network's: zero-core docs/az.md 88)
+        if v > 0 || !matches!(k, "S" | "MR" | "MEM" | "NN" | "NC" | "NM") {
             sb = sb.with_dimension_override(k, v as i64).map_err(oerr)?;
         }
     }
@@ -1371,6 +1369,13 @@ pub fn try_one(rt: &'static Runtime, spec: &SessionSpec, reference: Option<&crat
         Ok(x) => x,
         Err(e) => return Tried::Fatal(e),
     };
+    let mem = match MemSpec::of(&meta, spec.model) {
+        Ok(x) => x.map(|m| {
+            let c = MemCache::from_env(m.kv);
+            (m, c)
+        }),
+        Err(e) => return Tried::Fatal(e),
+    };
     let mut s = InferenceSession {
         path: spec.model.to_path_buf(),
         rt,
@@ -1398,6 +1403,7 @@ pub fn try_one(rt: &'static Runtime, spec: &SessionSpec, reference: Option<&crat
         t_align,
         static_tok,
         graphs: None,
+        mem,
     };
     s.graphs = graph_cache(&s);
     if let Some(r) = reference {
@@ -1407,6 +1413,7 @@ pub fn try_one(rt: &'static Runtime, spec: &SessionSpec, reference: Option<&crat
             Err(why) => return skip(s.device.clone(), why),
         }
         // (the self-test's batches are not the job's)
+        s.clear_memory_cache();
         s.calls = 0;
         s.rows = 0;
         s.run_s = 0.0;
@@ -1455,6 +1462,16 @@ impl InferenceSession {
     /// Free everything the session holds (on the GPU too); the next `eval` rebuilds it.
     pub fn release_device(&mut self) {
         self.session = None;
+        if let Some((_, c)) = self.mem.as_mut() {
+            c.clear();
+        }
+    }
+
+    /// Drop a memory network's cached keys / values (zero-core docs/az.md 88): the self-test's passes start alike.
+    pub fn clear_memory_cache(&mut self) {
+        if let Some((_, c)) = self.mem.as_mut() {
+            c.clear();
+        }
     }
 
     fn ensure(&mut self) -> Result<&mut Session, String> {
@@ -1493,10 +1510,22 @@ impl InferenceSession {
         let np: Vec<i64> = idx.iter().map(|&r| b.n_players[r] as i64).collect();
         let bel: Vec<bool> = idx.iter().map(|&r| b.extra[r] == ROW_BELIEF).collect();
         let (actions, aux_w, t_align) = (self.actions, self.aux_w, self.t_align);
+        // (a memory network's memory tokens apart from the tail - its trunk's tokens only in `t_*` -, each looked up in the
+        // cache: `memcache`, zero-core docs/az.md 88)
+        let mut mf: Option<MemFeeds> = None;
         let vr = match &self.widths {
             Some(w) => {
-                let v = varlen_piece(b, idx, w)?;
-                let m = int32_bound(n, nnz, self.features, actions, w.iter().copied().max().unwrap_or(0), &v);
+                let mask = self.mem.as_ref().map(|(m, _)| m.mask(w.len()));
+                let (v, voff) = varlen_piece_with(b, idx, w, mask.as_deref())?;
+                let mut m = int32_bound(n, nnz, self.features, actions, w.iter().copied().max().unwrap_or(0), &v);
+                if let Some((spec, cache)) = self.mem.as_mut() {
+                    let t0 = Instant::now();
+                    let f = cache.feeds(spec, b, &voff, idx);
+                    crate::memcache::counters().ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    // (the memory's places n (M + 1), its references NM + 1, rows NC + NN + 2)
+                    m = m.max((n as u64) * (f.max_row() as u64 + 2) + 64).max(f.m_ref.len() as u64 + 1).max((f.mc_kv.len() / spec.kv + f.nn()) as u64 + 2);
+                    mf = Some(f);
+                }
                 if m >= 1 << 31 {
                     return Err(format!("a piece of {n} rows whose integers could reach {m} in the graph: zero-onnx/2 keeps every integer below 2^31 (zero-core docs/az.md 46.2; smaller pieces)"));
                 }
@@ -1508,8 +1537,8 @@ impl InferenceSession {
         // docs/az.md 67; its padded rows' places B (T + n_tok + 1) + NT + 1 below 2^31 too)
         let t_cap = match (&self.static_tok, &vr) {
             (Some(st), Some(v)) => {
-                let t = st.t_for(b, idx, &v.t_off, &v.t_seg, t_align.unwrap_or(1) as usize);
-                let (mc, _) = st.mem_caps(&v.t_off, &v.t_seg, t_align.unwrap_or(1) as usize);
+                let t = st.t_for(b, idx, &v.t_off, t_align.unwrap_or(1) as usize);
+                let mc = mf.as_ref().map_or(0, |f| StaticTokens::mem_cap(&f.m_off, t_align.unwrap_or(1) as usize));
                 let m = (n as u64) * (t + st.n_tok + 1 + mc + 1) as u64 + v.t_seg.len() as u64 + 1;
                 if m >= 1 << 31 {
                     return Err(format!("a piece of {n} rows padded to {t} tokens: the static graph's places could reach {m}, past 2^31 (smaller pieces)"));
@@ -1523,10 +1552,10 @@ impl InferenceSession {
             Some(st) if st.fixed() && vr.is_some() => st.fixed_caps(b, idx),
             _ => (0, 0),
         };
-        // (a memory network's, zero-core docs/az.md 88: `mem_cap`'s length and the piece's trunk tail tokens)
-        let (mem_cap, nk) = match (&self.static_tok, &vr) {
-            (Some(st), Some(v)) => st.mem_caps(&v.t_off, &v.t_seg, t_align.unwrap_or(1) as usize),
-            _ => (0, 0),
+        // (a memory network's static / fixed graph, zero-core docs/az.md 88: `mem_cap`'s length)
+        let mem_cap = match (&self.static_tok, &mf) {
+            (Some(_), Some(f)) => StaticTokens::mem_cap(&f.m_off, t_align.unwrap_or(1) as usize),
+            _ => 0,
         };
         let v2 = vr.is_some();
         if let (Some(_), Some(v), Some(t)) = (self.graphs.as_ref(), vr.as_ref(), t_cap) {
@@ -1535,7 +1564,8 @@ impl InferenceSession {
                 opt_off: v.opt_off.clone(), opt_action: v.opt_action.clone(), t_off: v.t_off.clone(), t_seg: v.t_seg.clone(),
                 t_slot_hi: v.t_slot_hi.clone(), t_slot_lo: v.t_slot_lo.clone(), t_val: v.t_val.clone(), ov_off: v.ov_off.clone(),
                 ov_opt: v.ov_opt.clone(), ov_seg: v.ov_seg.clone(), ov_col: v.ov_col.clone(), ov_slot_hi: v.ov_slot_hi.clone(),
-                ov_slot_lo: v.ov_slot_lo.clone(), t, s: s_cap, mr: m_cap, mem: mem_cap, nk,
+                ov_slot_lo: v.ov_slot_lo.clone(), t, s: s_cap, mr: m_cap, mem: mem_cap,
+                memory: mf.clone().map(|f| crate::cudagraph::MemPiece { kv: self.mem.as_ref().map_or(0, |m| m.0.kv), width: self.mem.as_ref().map_or(0, |m| m.0.width), seg0: self.mem.as_ref().map_or(0, |m| m.0.segs[0]), feeds: f }),
             };
             let (rt, threads) = (self.rt, self.threads);
             let ord = match &self.binding {
@@ -1543,13 +1573,18 @@ impl InferenceSession {
                 _ => return Err("CUDA graphs on a session that isn't CUDA's".into()),
             };
             let make = move |path: &Path, caps: &crate::cudagraph::Caps| -> Result<Session, String> { graph_session(rt, ord, threads, path, caps) };
-            let (pol, val, mar, aux, refused) = self.graphs.as_mut().expect("checked").run(&piece, &make)?;
+            let (pol, val, mar, aux, refused, mn_kv) = self.graphs.as_mut().expect("checked").run(&piece, &make)?;
             if let Some(k) = refused.iter().position(|&x| x != 0) {
                 return Err(format!("the network refused {} tail token(s) / pointer override(s) of this batch (first: row {}): not tokens / targets it takes (zero-core docs/az.md 46)", refused.iter().sum::<i64>(), idx[k]));
             }
+            if let (Some(f), Some((_, c))) = (&mf, self.mem.as_mut()) {
+                let t0 = Instant::now();
+                c.insert(f, &mn_kv)?;
+                crate::memcache::counters().ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok((pol, val, mar, aux));
         }
-        let s = self.ensure()?;
+        self.ensure()?;
         let mut inputs = ort::inputs![
             "x_ptr" => Tensor::from_array((vec![n as i64 + 1], x_ptr)).map_err(oerr)?,
             "x_idx" => Tensor::from_array((vec![nnz as i64], x_idx)).map_err(oerr)?,
@@ -1587,19 +1622,30 @@ impl InferenceSession {
                     ]);
                 }
                 if mem_cap > 0 {
-                    // (a memory network's, zero-core docs/az.md 88: a row's memory tokens at most; the fixed graph's
-                    // trunk tail tokens of the piece at most, at least 1)
+                    // (a memory network's, zero-core docs/az.md 88: a row's memory references at most)
                     inputs.extend(ort::inputs!["mem_cap" => Tensor::from_array((vec![mem_cap as i64], vec![0i32; mem_cap])).map_err(oerr)?]);
-                    if m_cap > 0 {
-                        let k = nk.max(1);
-                        inputs.extend(ort::inputs!["tk_cap" => Tensor::from_array((vec![k as i64], vec![0i32; k])).map_err(oerr)?]);
-                    }
                 }
             } else if let Some(a) = t_align {
                 // (the fast graph's optional input, a GPU's: zero-core docs/az.md 66)
                 inputs.extend(ort::inputs!["t_align" => Tensor::from_array((Vec::<i64>::new(), vec![a])).map_err(oerr)?]);
             }
         }
+        if let (Some(f), Some((m, _))) = (mf.as_mut(), &self.mem) {
+            // (a memory network's memory inputs, zero-core docs/az.md 88: the new tokens, the cached rows, the references;
+            // moved into the tensors - what `insert` reads of the feeds stays)
+            let (nn, nc, wm, kv) = (f.nn(), f.mc_kv.len() / m.kv, m.width, m.kv);
+            let (nr, no) = (f.m_ref.len(), f.m_off.len());
+            inputs.extend(ort::inputs![
+                "mn_seg" => Tensor::from_array((vec![nn as i64], std::mem::take(&mut f.mn_seg))).map_err(oerr)?,
+                "mn_slot_hi" => Tensor::from_array((vec![nn as i64], std::mem::take(&mut f.mn_slot_hi))).map_err(oerr)?,
+                "mn_slot_lo" => Tensor::from_array((vec![nn as i64], std::mem::take(&mut f.mn_slot_lo))).map_err(oerr)?,
+                "mn_val" => Tensor::from_array((vec![nn as i64, wm as i64], std::mem::take(&mut f.mn_val))).map_err(oerr)?,
+                "mc_kv" => Tensor::from_array((vec![nc as i64, kv as i64], std::mem::take(&mut f.mc_kv))).map_err(oerr)?,
+                "m_off" => Tensor::from_array((vec![no as i64], std::mem::take(&mut f.m_off))).map_err(oerr)?,
+                "m_ref" => Tensor::from_array((vec![nr as i64], std::mem::take(&mut f.m_ref))).map_err(oerr)?,
+            ]);
+        }
+        let s = self.session.as_mut().expect("built");
         let out = s.run(inputs).map_err(oerr)?;
         if v2 {
             // (a zero-onnx/2 graph's `refused`: per row the tail tokens / overrides it does not take - torch raises on
@@ -1611,6 +1657,16 @@ impl InferenceSession {
             if let Some(k) = data.iter().position(|&x| x != 0) {
                 return Err(format!("the network refused {} tail token(s) / pointer override(s) of this batch (first: row {}): not tokens / targets it takes (zero-core docs/az.md 46)", data.iter().sum::<i64>(), idx[k]));
             }
+        }
+        if let (Some(f), Some((m, c))) = (&mf, self.mem.as_mut()) {
+            // (the new tokens' keys / values cached: zero-core docs/az.md 88)
+            let (shape, data) = out["mn_kv"].try_extract_tensor::<f32>().map_err(oerr)?;
+            if shape.len() != 2 || shape[1] as usize != m.kv {
+                return Err(format!("output mn_kv: shape {shape:?}, want [NN, {}]", m.kv));
+            }
+            let t0 = Instant::now();
+            c.insert(f, data)?;
+            crate::memcache::counters().ns.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let take = |name: &str, w: usize| -> Result<Vec<f32>, String> {
             let (shape, data) = out[name].try_extract_tensor::<f32>().map_err(oerr)?;
@@ -1740,6 +1796,13 @@ pub fn int32_bound(n: usize, nnz: usize, features: usize, actions: usize, tail_w
 }
 
 pub fn varlen_piece(b: &Batch, idx: &[usize], widths: &[usize]) -> Result<VarlenPiece, String> {
+    varlen_piece_with(b, idx, widths, None).map(|x| x.0)
+}
+
+/// `varlen_piece`, the tokens of the segments `skip` flags (a memory network's memory segments, zero-core docs/az.md 88:
+/// `memcache` feeds them) left out of the tail -> (the piece, each of `b`'s tail tokens' first float in `b.t_val` and
+/// the end: a sparse token's (`Batch::ts_*`, docs/az.md 88.6) holds none, its non-zeros are densified into the piece).
+pub fn varlen_piece_with(b: &Batch, idx: &[usize], widths: &[usize], skip: Option<&[bool]>) -> Result<(VarlenPiece, Vec<usize>), String> {
     let mut v = VarlenPiece {
         opt_off: vec![0],
         opt_action: Vec::new(),
@@ -1760,18 +1823,50 @@ pub fn varlen_piece(b: &Batch, idx: &[usize], widths: &[usize]) -> Result<Varlen
     if (tails && b.t_off.len() != b.b + 1) || (ovs && b.ov_off.len() != b.b + 1) {
         return Err(format!("a batch of {} rows with {} tail / {} override offsets", b.b, b.t_off.len(), b.ov_off.len()));
     }
-    // each tail token's first float (its segment's width, the graph's)
+    // each tail token's first float (its segment's width, the graph's; a sparse token's none)
+    let sparse = b.has_sparse();
+    if sparse {
+        let ns = b.ts_off.len().saturating_sub(1);
+        if !tails || b.ts_row.len() != b.b + 1 || b.ts_row[b.b] as usize != ns || b.ts_off.last().map(|&x| x as usize) != Some(b.ts_col.len()) || b.ts_col.len() != b.ts_val.len() {
+            return Err(format!("a batch of {} rows with {} sparse row offsets, {} sparse tokens' offsets, {} / {} non-zeros", b.b, b.ts_row.len(), b.ts_off.len(), b.ts_col.len(), b.ts_val.len()));
+        }
+    }
     let mut voff = Vec::with_capacity(b.t_seg.len() + 1);
     voff.push(0usize);
-    for &s in &b.t_seg {
-        let w = widths.get(s as usize).copied().unwrap_or(0);
-        if w == 0 {
-            return Err(format!("a tail token of segment {s}: not one of the network's tail segments"));
+    let mut last = 0usize;
+    for r in 0..if tails { b.b } else { 0 } {
+        let (j0, j1) = (b.t_off[r] as usize, b.t_off[r + 1] as usize);
+        let nd = if sparse {
+            let ns = (b.ts_row[r + 1] - b.ts_row[r]) as usize;
+            if ns > j1 - j0 {
+                return Err(format!("row {r}: {ns} sparse tail tokens of its {}", j1 - j0));
+            }
+            j1 - ns
+        } else {
+            j1
+        };
+        for j in j0..j1 {
+            let s = b.t_seg[j];
+            let w = widths.get(s as usize).copied().unwrap_or(0);
+            if w == 0 {
+                return Err(format!("a tail token of segment {s}: not one of the network's tail segments"));
+            }
+            if j < nd {
+                last += w;
+            } else {
+                let (c, _) = b.sparse_nz(b.sparse_tok(r, j).expect("a sparse token"));
+                if c.iter().any(|&c| c as usize >= w) {
+                    return Err(format!("a sparse tail token of segment {s} with a column past its width {w}"));
+                }
+            }
+            voff.push(last);
         }
-        voff.push(voff.last().unwrap() + w);
     }
-    if *voff.last().unwrap() != b.t_val.len() {
-        return Err(format!("{} tail floats for tail tokens of {}", b.t_val.len(), voff.last().unwrap()));
+    if voff.len() != b.t_seg.len() + 1 {
+        return Err(format!("{} tail tokens in rows' offsets of {}", b.t_seg.len(), voff.len() - 1));
+    }
+    if last != b.t_val.len() {
+        return Err(format!("{} tail floats for tail tokens of {last}", b.t_val.len()));
     }
     for &r in idx {
         let (o0, o1) = (b.opt_off[r] as usize, b.opt_off[r + 1] as usize);
@@ -1779,10 +1874,23 @@ pub fn varlen_piece(b: &Batch, idx: &[usize], widths: &[usize]) -> Result<Varlen
         v.opt_off.push(v.opt_action.len() as i64);
         if tails {
             for j in b.t_off[r] as usize..b.t_off[r + 1] as usize {
+                if skip.is_some_and(|m| m.get(b.t_seg[j] as usize).copied().unwrap_or(false)) {
+                    continue;
+                }
                 v.t_seg.push(b.t_seg[j] as i32);
                 v.t_slot_hi.push((b.t_slot[j] >> 16) as i32);
                 v.t_slot_lo.push((b.t_slot[j] & 0xffff) as i32);
-                v.t_val.extend_from_slice(&b.t_val[voff[j]..voff[j + 1]]);
+                match b.sparse_tok(r, j) {
+                    None => v.t_val.extend_from_slice(&b.t_val[voff[j]..voff[j + 1]]),
+                    Some(k) => {
+                        let o = v.t_val.len();
+                        v.t_val.resize(o + widths[b.t_seg[j] as usize], 0.0);
+                        let (c, x) = b.sparse_nz(k);
+                        for (&c, &x) in c.iter().zip(x) {
+                            v.t_val[o + c as usize] = x;
+                        }
+                    }
+                }
             }
         }
         v.t_off.push(v.t_seg.len() as i64);
@@ -1798,7 +1906,7 @@ pub fn varlen_piece(b: &Batch, idx: &[usize], widths: &[usize]) -> Result<Varlen
         }
         v.ov_off.push(v.ov_opt.len() as i64);
     }
-    Ok(v)
+    Ok((v, voff))
 }
 
 impl Evaluator for InferenceSession {
@@ -2129,32 +2237,60 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_networks_static_tokens_count_the_memory_apart() {
-        // (zero-core docs/az.md 88) metadata: one flagged head slot (feature 1), memory segments 5 and 6
-        let g = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
-        let p = Path::new("m.onnx");
-        let meta = g(&[("static", "1"), ("presence", "[1, -1]"), ("memory", r#"{"segments": [5, 6], "dim": 64, "heads": 2}"#)]);
-        let st = static_of(&meta, p, 4).unwrap().unwrap();
-        assert_eq!(st.memory, vec![5, 6]);
-        assert!(static_of(&g(&[("static", "1"), ("presence", "[1]")]), p, 4).unwrap().unwrap().memory.is_empty());
-        assert!(static_of(&g(&[("static", "1"), ("presence", "[1]"), ("memory", "{}")]), p, 4).is_err());
-        // 3 rows: row 0 head slot present, 2 trunk + 5 memory tail tokens; row 1 1 trunk; row 2 3 memory
+    fn a_memory_networks_mem_cap_and_tail_leave_the_memory_out() {
+        // (zero-core docs/az.md 88) `mem_cap`: a row's most references, at least 1, rounded up to the alignment
+        assert_eq!(StaticTokens::mem_cap(&[0, 5, 5, 8], 1), 5);
+        assert_eq!(StaticTokens::mem_cap(&[0, 5, 5, 8], 8), 8);
+        assert_eq!(StaticTokens::mem_cap(&[0, 0, 0], 1), 1);
+        // a piece's tail without the memory segments' tokens (5 and 6), each token's first float kept for the cache
         let mut b = Batch::default();
-        b.b = 3;
-        b.xs_off = vec![0, 1, 1, 1];
-        b.xs_idx = vec![1];
-        b.xs_val = vec![1.0];
-        let t_off = [0i64, 7, 8, 11];
-        let t_seg = [0, 1, 5, 5, 5, 6, 6, 1, 5, 5, 6];
-        // T: the head (global + always slot + flagged) and the trunk tail only - row 0: 3 + 2
-        assert_eq!(st.t_for(&b, &[0, 1, 2], &t_off, &t_seg, 1), 5);
-        assert_eq!(st.t_for(&b, &[0, 1, 2], &t_off, &t_seg, 8), 8);
-        assert_eq!(st.mem_caps(&t_off, &t_seg, 1), (5, 3));
-        assert_eq!(st.mem_caps(&t_off, &t_seg, 8), (8, 3));
-        assert_eq!(st.mem_caps(&[0, 1], &[0], 8), (8, 1));
-        let plain = StaticTokens { memory: Vec::new(), ..st.clone() };
-        assert_eq!(plain.t_for(&b, &[0, 1, 2], &t_off, &t_seg, 1), 10);
-        assert_eq!(plain.mem_caps(&t_off, &t_seg, 1), (0, 0));
+        b.b = 2;
+        b.t_off = vec![0, 3, 4];
+        b.t_seg = vec![0, 5, 6, 0];
+        b.t_slot = vec![1, 2, 3, 4];
+        b.t_val = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        b.opt_off = vec![0, 0, 0];
+        let widths = [2usize, 0, 0, 0, 0, 1, 2];
+        let spec = MemSpec::new(vec![5, 6], 2, 4);
+        let (v, voff) = varlen_piece_with(&b, &[0, 1], &widths, Some(&spec.mask(widths.len()))).unwrap();
+        assert_eq!(v.t_off, vec![0, 1, 2]);
+        assert_eq!(v.t_seg, vec![0, 0]);
+        assert_eq!(v.t_val, vec![1.0, 2.0, 6.0, 7.0]);
+        assert_eq!(voff, vec![0, 2, 3, 5, 7]);
+        assert_eq!(varlen_piece(&b, &[0, 1], &widths).unwrap().t_seg, vec![0, 5, 6, 0]);
+        // the same rows with the memory tokens sparse (`Batch::ts_*`, zero-core docs/az.md 88.6): the same pieces, the same
+        // feeds and cache keys (a dense and a sparse batch share one cache's entries)
+        static SEGS: [zero_search::TailSeg; 3] = [
+            zero_search::TailSeg { seg: 0, name: "a", width: 2, head: 0 },
+            zero_search::TailSeg { seg: 5, name: "m", width: 1, head: 0 },
+            zero_search::TailSeg { seg: 6, name: "n", width: 2, head: 0 },
+        ];
+        let mut sp = b.clone();
+        sp.t_val = vec![1.0, 2.0, 6.0, 7.0];
+        sp.t_segs = &SEGS;
+        sp.t_sparse = &[5, 6];
+        sp.ts_row = vec![0, 2, 2];
+        sp.ts_off = vec![0, 1, 3];
+        sp.ts_col = vec![0, 0, 1];
+        sp.ts_val = vec![3.0, 4.0, 5.0];
+        assert_eq!(sp.dense_t_val(), b.t_val);
+        let (v2, _) = varlen_piece_with(&sp, &[0, 1], &widths, Some(&spec.mask(widths.len()))).unwrap();
+        assert_eq!((v2.t_off, v2.t_seg, v2.t_val), (v.t_off.clone(), v.t_seg.clone(), v.t_val.clone()));
+        let (full, full2) = (varlen_piece(&b, &[1, 0], &widths).unwrap(), varlen_piece(&sp, &[1, 0], &widths).unwrap());
+        assert_eq!((full.t_seg, full.t_val), (full2.t_seg, full2.t_val));
+        let (_, voff2) = varlen_piece_with(&sp, &[0, 1], &widths, Some(&spec.mask(widths.len()))).unwrap();
+        let mut cache = crate::memcache::MemCache::new(4, 1 << 20);
+        let f1 = cache.feeds(&spec, &b, &voff, &[0, 1]);
+        let f2 = cache.feeds(&spec, &sp, &voff2, &[0, 1]);
+        assert_eq!((f1.mn_seg.clone(), f1.mn_slot_lo.clone(), f1.mn_val.clone(), f1.m_off.clone(), f1.m_ref.clone()), (f2.mn_seg.clone(), f2.mn_slot_lo.clone(), f2.mn_val.clone(), f2.m_off.clone(), f2.m_ref.clone()));
+        assert_eq!(f1.mn_val, vec![3.0, 0.0, 4.0, 5.0]);
+        cache.insert(&f1, &[0.5; 8]).unwrap();
+        let f3 = cache.feeds(&spec, &sp, &voff2, &[0, 1]);
+        assert_eq!((f3.nn(), f3.mc_kv.len(), f3.m_ref.clone()), (0, 8, vec![0, 1]));
+        // (a malformed sparse batch is refused, not read past)
+        let mut bad = sp.clone();
+        bad.ts_row = vec![0, 3, 3];
+        assert!(varlen_piece(&bad, &[0], &widths).is_err());
     }
 
     #[test]

@@ -1334,10 +1334,12 @@ fn samples_dict(py: Python<'_>, recs: Vec<Record>, f: usize, rows: RowKinds) -> 
         a.set_item("t_val", s.t_val.into_pyarray(py))?;
     }
     if !s.p_segs.is_empty() {
-        // prefix segments (docs/az.md 88): the rows' prefix tokens by reference to stores local to this dict
+        // prefix segments (docs/az.md 88): the rows' prefix tokens as runs of stores local to this dict
         a.set_item("p_segs", s.p_segs.into_pyarray(py))?;
         a.set_item("p_store", s.p_store.into_pyarray(py))?;
-        a.set_item("p_len", s.p_len.into_pyarray(py))?;
+        a.set_item("pr_off", s.pr_off.into_pyarray(py))?;
+        a.set_item("pr_start", s.pr_start.into_pyarray(py))?;
+        a.set_item("pr_len", s.pr_len.into_pyarray(py))?;
         a.set_item("ps_off", s.ps_off.into_pyarray(py))?;
         a.set_item("ps_slot", s.ps_slot.into_pyarray(py))?;
         a.set_item("ps_nz", s.ps_nz.into_pyarray(py))?;
@@ -1623,7 +1625,9 @@ impl PySearchDriver {
     }
 
     fn to_py(&self, py: Python<'_>, r: Option<Batch>) -> PyResult<Option<PyObject>> {
-        let Some(b) = r else { return Ok(None) };
+        let Some(mut b) = r else { return Ok(None) };
+        // (the Python batch format: every tail token's floats dense, docs/az.md 88.6)
+        b.densify_tail();
         let (key, external) = self.d.keys()[b.key as usize].clone();
         let a = PyDict::new(py);
         let n = b.b;

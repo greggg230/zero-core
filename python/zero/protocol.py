@@ -40,9 +40,10 @@ stays the head (densification never touches the tail). Sample dicts carry the sa
 them has none of these keys.
 
 Prefix segments (a game's `prefix_segs`, docs/az.md 88: its history): sample dicts (never batches) keep the rows'
-prefix-segment tokens once per seat's store - `p_segs` uint16 [K], `p_store` int32 [N], `p_len` uint32 [N * K],
-`ps_off` int64 [S * K + 1], `ps_slot` uint32, `ps_nz` int64, `ps_col` uint16, `ps_val` f32 (`rows.PREFIX_KEYS`, the
-format in zero/rows.py) - and `t_*` then hold each row's other tokens. `concat_samples` appends the stores (indexes
+prefix-segment tokens once per seat's store, each row taking runs of its store's lists - `p_segs` uint16 [K],
+`p_store` int32 [N], `pr_off` int64 [N * K + 1], `pr_start` uint32, `pr_len` uint32, `ps_off` int64 [S * K + 1],
+`ps_slot` uint32, `ps_nz` int64, `ps_col` uint16, `ps_val` f32 (`rows.PREFIX_KEYS`, the format in zero/rows.py) - and
+`t_*` then hold each row's other tokens. `concat_samples` appends the stores (indexes
 re-based), `take_rows` keeps the referenced ones (canonical), `rows.Tail.from_arrays` gives the full rows.
 
 An external batch ('ext') holds B requests: `states` (list of str: the game's
@@ -71,7 +72,8 @@ ALL_SAMPLE_KEYS = SAMPLE_KEYS + OPTIONAL_SAMPLE_KEYS
 TAIL_SAMPLE_KEYS = ('t_off', 't_seg', 't_slot', 't_val')
 OV_SAMPLE_KEYS = ('ov_off', 'ov_opt', 'ov_tok')
 # prefix segments' stores (docs/az.md 88; a game with `prefix_segs` only): with the tail's keys
-PREFIX_SAMPLE_KEYS = ('p_segs', 'p_store', 'p_len', 'ps_off', 'ps_slot', 'ps_nz', 'ps_col', 'ps_val')
+PREFIX_SAMPLE_KEYS = ('p_segs', 'p_store', 'pr_off', 'pr_start', 'pr_len', 'ps_off', 'ps_slot', 'ps_nz', 'ps_col',
+                      'ps_val')
 ROW_SAMPLE_KEYS = TAIL_SAMPLE_KEYS + OV_SAMPLE_KEYS
 CSR_SAMPLE_KEYS = ROW_SAMPLE_KEYS + PREFIX_SAMPLE_KEYS     # (every key never sliced by row index)
 
@@ -206,8 +208,8 @@ def validate_rows(a, B, nopt, tails=None):
         if 'p_store' in a or any(k in a for k in PREFIX_SAMPLE_KEYS):
             # (prefix stores, docs/az.md 88: their arrays' consistency, no own token of a prefix segment)
             assert all(k in a for k in PREFIX_SAMPLE_KEYS), 'prefix stores without all their arrays'
-            assert a['p_store'].dtype == np.int32 and a['p_len'].dtype == np.uint32 and a['ps_off'].dtype == np.int64 \
-                and a['ps_slot'].dtype == np.uint32 and a['ps_nz'].dtype == np.int64 and a['ps_col'].dtype == np.uint16 \
+            assert a['p_store'].dtype == np.int32 and a['pr_off'].dtype == np.int64 and a['pr_start'].dtype == np.uint32 \
+                and a['pr_len'].dtype == np.uint32 and a['ps_off'].dtype == np.int64 and a['ps_slot'].dtype == np.uint32 and a['ps_nz'].dtype == np.int64 and a['ps_col'].dtype == np.uint16 \
                 and a['ps_val'].dtype == np.float32 and a['p_segs'].dtype == np.uint16
             from .rows import PTail
             PTail(Tail.from_arrays(a, tails, full=False), Prefix.from_arrays(a, tails))    # (own tokens, stores: checked)

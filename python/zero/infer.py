@@ -1453,10 +1453,14 @@ class NetEvaluator:
 
     `precision` (the run setting infer_precision, docs/az.md 57; opt-in): 'fp32' (default: as before), 'bf16'
     (bfloat16 autocast around every forward, the CUDA graphs' captures included) or 'tf32' (TF32 matmuls in every
-    eager forward and graph capture); on a CPU / MPS evaluator float32 whatever it says (said on stderr)."""
+    eager forward and graph capture); on a CPU / MPS evaluator float32 whatever it says (said on stderr).
+
+    `memory_cache_mb` (a network with memory segments, docs/az.md 88.6): the eager forwards' cache of memory tokens'
+    keys / values (`memkv.MemoryKVCache`, at most this many MB; default 256, 0 off) - each distinct token embedded
+    once, not at every leaf; the answers those without it to float rounding. Emptied on new weights."""
 
     def __init__(self, model, device='cpu', graphs=None, workers=1, allow_mismatch=False, max_rows=None,
-                 token_chunks=1, precision='fp32'):
+                 token_chunks=1, precision='fp32', memory_cache_mb=None):
         if max_rows is not None and int(max_rows) < 1:
             raise ValueError(f'max_rows {max_rows}: at least 1 (None: every batch whole)')
         # a token network's CUDA graphs: each batch as at most this many length-sorted chunks (docs/az.md 43.11;
@@ -1475,6 +1479,9 @@ class NetEvaluator:
         self.amp = use_amp(model, self.device) or self.precision == 'bf16'
         self.tf32 = self.precision == 'tf32'
         self._check_game_tails()
+        from .memkv import DEFAULT_MB, MemoryKVCache
+        mb = DEFAULT_MB if memory_cache_mb is None else float(memory_cache_mb)
+        self.memcache = MemoryKVCache(int(mb * (1 << 20))) if mb > 0 else None
         if getattr(model, 'config', {}).get('arch') == 'tokens':
             self.fast = self._token_graphs(graphs)
         else:
@@ -1557,7 +1564,18 @@ class NetEvaluator:
         if not kw:
             return {}
         out = {}
-        if 'tail' in kw:
+        if self.memcache is not None and getattr(self.model, 'mem', None) and kw.get('tail') is not None:
+            # (docs/az.md 88.6: the memory's keys / values from the cache, the trunk's tail apart; the overrides resolved
+            # against the trunk's tail - an override naming a memory token finds no token there and is refused)
+            with self._fwd_ctx():
+                trunk, out['mem'] = self.memcache.prepare(self.model, kw['tail'], self.device)
+            if trunk is None:
+                # (no trunk tail token: the empty tail, made at once; the overrides resolved against an empty Tail)
+                out['tail'] = self.model.empty_tail(self.device)
+                if 'ov' in kw:
+                    trunk = type(kw['tail']).empty(kw['tail'].N, kw['tail']._src())
+            kw = dict(kw, tail=trunk)
+        if kw.get('tail') is not None and 'tail' not in out:
             out['tail'] = kw['tail'].to_torch(self.device)
         if 'ov' in kw:
             from . import rows as R
@@ -1610,6 +1628,8 @@ class NetEvaluator:
         if unexpected or any(not k.startswith('aux_') for k in missing):
             raise RuntimeError(f'set_weights: state mismatch (missing {missing}, unexpected {unexpected})')
         self.model.eval()
+        if self.memcache is not None:
+            self.memcache.clear()
         if self.fast is not None:
             self.fast.refresh()
 
@@ -1627,6 +1647,8 @@ class NetEvaluator:
             return self.set_weights(model.state_dict())
         self.model = model.to(self.device).eval()
         self._check_game_tails()
+        if self.memcache is not None:
+            self.memcache.clear()
         if isinstance(self.fast, TokenGraphRunner):
             self.fast = self._token_runner()
         elif self.fast is not None:

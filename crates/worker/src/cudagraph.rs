@@ -66,10 +66,13 @@ pub struct Caps {
     /// run; 0 for the static graph.
     pub s: usize,
     pub mr: usize,
-    /// A memory network's (zero-core docs/az.md 88): a row's memory tokens at most (`mem_cap`; 0: a network without
-    /// memory), and the fixed graph's trunk tail tokens of the batch at most (`tk_cap`; 0 for the static graph).
+    /// A memory network's (zero-core docs/az.md 88): a row's memory references at most (`mem_cap`; 0: a network
+    /// without memory), the new memory tokens (`mn_*`: NN), the cached key / value rows (`mc_kv`: NC) and the
+    /// references (`m_ref`: NM) of the batch.
     pub mem: usize,
-    pub nk: usize,
+    pub nn: usize,
+    pub nc: usize,
+    pub nm: usize,
 }
 
 /// A memory network's bucket of M memory places a row takes pieces of up to this many fewer (masked: the same answers
@@ -92,19 +95,20 @@ impl Caps {
         let per = |x: usize, a: usize| up((x as f64 / s.b.max(1) as f64 * 1.25 * b as f64).ceil() as usize + a, a);
         let nt = per(s.nt, 64);
         let (sc, mr) = if s.mr == 0 { (0, 0) } else { (per(s.s, 64) + ax * (b - s.b), up(s.mr + 8, 16)) };
-        // (a memory network's: M the piece's rounded up to 32; the fixed graph's NK and the tail floats `Cache::fit_memory`
-        // sets, from the tail padding's plan)
-        let mem = if s.mem == 0 { 0 } else { up(s.mem, 32) };
-        let nk = 0;
-        Caps { b, nnz: per(s.nnz, 256), k: per(s.k, 64), nt, l: s.l + 120 * (nt - s.nt), no: per(s.no, 16).max(16), t: s.t, s: sc, mr, mem, nk }
+        // (a memory network's: M the piece's rounded up to 32; NN, NC and NM a quarter over the piece's, NN at least one
+        // padding token - the padding references' -, rounded up to 64)
+        let (mem, nn, nc, nm) = if s.mem == 0 { (0, 0, 0, 0) } else { (up(s.mem, 32), up(s.nn + s.nn / 4 + 1, 64), up(s.nc + s.nc / 4 + 1, 64), up(s.nm + s.nm / 4 + 1, 64)) };
+        Caps { b, nnz: per(s.nnz, 256), k: per(s.k, 64), nt, l: s.l + 120 * (nt - s.nt), no: per(s.no, 16).max(16), t: s.t, s: sc, mr, mem, nn, nc, nm }
     }
 
-    /// A memory network's M holds piece `s`'s, within MEM_SLACK (and a bucket without memory a piece without).
+    /// A memory network's M holds piece `s`'s, within MEM_SLACK, its NN (one padding token more), NC and NM the
+    /// piece's, the padding references within the padding rows' M (and a bucket without memory a piece without).
     fn holds_memory(&self, s: &Caps) -> bool {
         if s.mem == 0 {
             return self.mem == 0;
         }
-        self.mem >= s.mem && self.mem <= s.mem + MEM_SLACK
+        self.mem >= s.mem && self.mem <= s.mem + MEM_SLACK && self.nn > s.nn && self.nc >= s.nc && self.nm >= s.nm
+            && self.nm - s.nm <= self.b.saturating_sub(s.b) * self.mem
     }
 
     /// The bucket holds piece `s` (its tail padding found too: [`tail_plan`]).
@@ -113,35 +117,17 @@ impl Caps {
         self.b >= s.b + 16 && self.nnz >= s.nnz && self.k >= s.k && self.nt >= s.nt && self.l >= s.l && self.no >= s.no && t_ok
             && self.mr >= s.mr && (s.mr == 0 || self.s >= s.s + ax * (self.b - s.b))
             && self.holds_memory(s)
-            && match tail_plan(self.nt - s.nt, self.l - s.l, tails, self.b - s.b) {
-                // (the fixed graph of a memory network: NK room for the piece's trunk tail tokens and the padding's)
-                Some(p) => s.mem == 0 || s.mr == 0 || self.nk >= s.nk + tails.trunk_in(&p),
-                None => false,
-            }
+            && tail_plan(self.nt - s.nt, self.l - s.l, tails, self.b - s.b).is_some()
     }
 }
 
 /// The tail segments a padding token may use: (segment, width in floats, slots), from the graph's metadata `tails`
-/// ([segment, name, width, slots]: a tail segment with slots and floats); and a memory network's memory segments
-/// (zero-core docs/az.md 88: metadata `memory`), each MEM_PAD_ROW slots a padding row - a padding row's memory past
-/// the bucket's M is refused on that row only, never read.
+/// ([segment, name, width, slots]: a tail segment with slots and floats) - a memory network's memory segments
+/// (zero-core docs/az.md 88: metadata `memory`) aside: their tokens are the memory inputs, never in `t_*`.
 #[derive(Clone, Debug, Default)]
-pub struct Tails(pub Vec<(i32, usize, usize)>, pub Vec<i32>);
-
-/// A memory segment's padding tokens a padding row may hold (`Tails`): the bulk of a memory network's tail padding.
-pub const MEM_PAD_ROW: usize = 1 << 16;
+pub struct Tails(pub Vec<(i32, usize, usize)>);
 
 impl Tails {
-    /// The widest memory segment's width (None: no memory segment with floats).
-    pub fn mem_width(&self) -> Option<usize> {
-        self.0.iter().filter(|t| self.1.contains(&t.0)).map(|t| t.1).max()
-    }
-
-    /// A padding plan's trunk (not memory) tokens.
-    pub fn trunk_in(&self, plan: &[i32]) -> usize {
-        plan.iter().filter(|s| !self.1.contains(s)).count()
-    }
-
     pub fn of(meta: &[(String, String)]) -> Result<Tails, String> {
         let raw = meta.iter().find(|e| e.0 == "tails").map(|e| e.1.as_str()).ok_or("a static graph without metadata tails")?;
         let v: Vec<serde_json::Value> = serde_json::from_str(raw).map_err(|e| format!("metadata tails: {e}"))?;
@@ -150,9 +136,7 @@ impl Tails {
         for t in v {
             let (seg, w, n) = (t[0].as_i64(), t[2].as_u64(), t[3].as_u64());
             if let (Some(seg), Some(w), Some(n)) = (seg, w, n) {
-                if w > 0 && memory.contains(&(seg as i32)) {
-                    out.push((seg as i32, w as usize, MEM_PAD_ROW));
-                } else if w > 0 && n > 0 {
+                if w > 0 && n > 0 && !memory.contains(&(seg as i32)) {
                     out.push((seg as i32, w as usize, n as usize));
                 }
             }
@@ -160,7 +144,7 @@ impl Tails {
         if out.is_empty() {
             return Err("metadata tails: no tail segment with slots and floats".into());
         }
-        Ok(Tails(out, memory))
+        Ok(Tails(out))
     }
 }
 
@@ -273,15 +257,29 @@ pub struct Piece {
     /// The fixed graph's present head slots and a row's most non-zeros in a run (`Caps`); 0 for the static graph.
     pub s: usize,
     pub mr: usize,
-    /// A memory network's (zero-core docs/az.md 88): `mem_cap`'s length (a row's memory tokens at most, at least 1; 0:
-    /// no memory) and the piece's trunk tail tokens (the fixed graph's `tk_cap`: its length at least that, and 1).
+    /// A memory network's (zero-core docs/az.md 88): `mem_cap`'s length (a row's memory references at most, at least
+    /// 1; 0: no memory) and its memory inputs.
     pub mem: usize,
-    pub nk: usize,
+    pub memory: Option<MemPiece>,
+}
+
+/// A memory network's memory inputs of a piece (`memcache::MemFeeds`) with the graph's sizes: a key / value row's
+/// floats (`kv`), `mn_val`'s width and the first memory segment (`seg0`: the padding tokens').
+#[derive(Clone, Debug, Default)]
+pub struct MemPiece {
+    pub kv: usize,
+    pub width: usize,
+    pub seg0: i32,
+    pub feeds: crate::memcache::MemFeeds,
 }
 
 impl Piece {
     pub fn sizes(&self) -> Caps {
-        Caps { b: self.n_players.len(), nnz: self.x_idx.len(), k: self.opt_action.len(), nt: self.t_seg.len(), l: self.t_val.len(), no: self.ov_opt.len(), t: self.t, s: self.s, mr: self.mr, mem: self.mem, nk: self.nk }
+        let (nn, nc, nm) = match &self.memory {
+            Some(m) => (m.feeds.nn(), m.feeds.mc_kv.len() / m.kv.max(1), m.feeds.m_ref.len()),
+            None => (0, 0, 0),
+        };
+        Caps { b: self.n_players.len(), nnz: self.x_idx.len(), k: self.opt_action.len(), nt: self.t_seg.len(), l: self.t_val.len(), no: self.ov_opt.len(), t: self.t, s: self.s, mr: self.mr, mem: self.mem, nn, nc, nm }
     }
 }
 
@@ -379,25 +377,34 @@ pub fn pad(p: &Piece, caps: &Caps, tails: &Tails, actions: usize, pad_features: 
     q.mr = caps.mr;
     q.t = caps.t;
     q.mem = caps.mem;
-    q.nk = caps.nk;
+    // a memory network's (zero-core docs/az.md 88): padding new tokens (the first memory segment's slot 0, zero floats),
+    // zero cached rows, the real rows' references to new tokens moved past the padding cached rows, and the padding
+    // references (to the first padding token) in the padding rows, the last first, at most M a row
+    match (&mut q.memory, caps.mem > 0) {
+        (Some(m), true) => {
+            let (kv, w, seg0) = (m.kv, m.width, m.seg0);
+            let f = &mut m.feeds;
+            let shift = (caps.nc - s.nc) as i64;
+            for r in f.m_ref.iter_mut() {
+                if *r >= s.nc as i64 {
+                    *r += shift;
+                }
+            }
+            f.mc_kv.resize(caps.nc * kv, 0.0);
+            let k = caps.nn - s.nn;
+            f.mn_seg.extend(std::iter::repeat_n(seg0, k));
+            f.mn_slot_hi.extend(std::iter::repeat_n(0i32, k));
+            f.mn_slot_lo.extend(std::iter::repeat_n(0i32, k));
+            f.mn_val.resize(caps.nn * w, 0.0);
+            let c = spread(caps.nm - s.nm, np, caps.mem)?;
+            extend_off(&mut f.m_off, &c);
+            f.m_ref.extend(std::iter::repeat_n((caps.nc + s.nn) as i64, caps.nm - s.nm));
+        }
+        (None, false) => {}
+        _ => return Err(format!("bucket {caps:?} for a piece of {s:?}: memory inputs and capacities differ")),
+    }
     debug_assert_eq!(q.sizes(), Caps { b: caps.b, ..*caps });
     Ok(q)
-}
-
-/// A memory network's bucket for piece `s` (zero-core docs/az.md 88): the tail padding's floats the widest memory
-/// segment's width a token (its bulk then memory tokens - every padding row has room for them), the fixed graph's
-/// NK the piece's trunk tail tokens and a quarter more, plus the padding plan's trunk tokens.
-pub fn fit_memory(caps: &mut Caps, s: &Caps, tails: &Tails) {
-    if s.mem == 0 {
-        return;
-    }
-    if let Some(wm) = tails.mem_width() {
-        caps.l = s.l + wm * (caps.nt - s.nt);
-    }
-    if s.mr > 0 {
-        let pad = tail_plan(caps.nt - s.nt, caps.l - s.l, tails, caps.b - s.b).map_or(caps.nt - s.nt, |p| tails.trunk_in(&p));
-        caps.nk = up(s.nk + s.nk / 4 + pad + 1, 64);
-    }
 }
 
 /// One fixed-shape session with its graph captured: pinned host buffers bound as inputs and outputs.
@@ -493,7 +500,7 @@ pub struct Cache {
 
 impl Cache {
     /// The bucket for piece `s` (made, or remade larger, when none holds it): its index.
-    fn bucket_for(&mut self, s: &Caps, make: &dyn Fn(&Path, &Caps) -> Result<Session, String>) -> Result<usize, String> {
+    fn bucket_for(&mut self, s: &Caps, mem: Option<(usize, usize)>, make: &dyn Fn(&Path, &Caps) -> Result<Session, String>) -> Result<usize, String> {
         self.tick += 1;
         let ax = self.always_extra;
         // (a bucket fits when it holds the piece and its padding rows have room for the padding non-zeros and options)
@@ -505,15 +512,13 @@ impl Cache {
         }
         // a bucket of this T that holds the rows but not the rest grows (its successor holds both)
         let mut caps = Caps::for_piece(s, ax);
-        fit_memory(&mut caps, s, &self.tails);
         let near = |t: usize| if s.mr == 0 { t == s.t } else { t >= s.t && t <= s.t + T_SLACK };
         if let Some(i) = self.buckets.iter().position(|b| near(b.caps.t) && b.caps.b >= caps.b) {
             let o = self.buckets.remove(i).caps;
             let b = o.b.max(caps.b).max(up(s.b + 16, 64));
             let sc = if s.mr == 0 { 0 } else { o.s.max(caps.s).max(s.s + ax * (b - s.b)) };
-            caps = Caps { b, nnz: o.nnz.max(caps.nnz), k: o.k.max(caps.k), nt: o.nt.max(caps.nt), l: 0, no: o.no.max(caps.no), t: o.t.max(s.t), s: sc, mr: o.mr.max(caps.mr), mem: caps.mem, nk: 0 };
+            caps = Caps { b, nnz: o.nnz.max(caps.nnz), k: o.k.max(caps.k), nt: o.nt.max(caps.nt), l: 0, no: o.no.max(caps.no), t: o.t.max(s.t), s: sc, mr: o.mr.max(caps.mr), mem: caps.mem, nn: o.nn.max(caps.nn), nc: o.nc.max(caps.nc), nm: o.nm.max(caps.nm) };
             caps.l = s.l + 120 * (caps.nt - s.nt);
-            fit_memory(&mut caps, s, &self.tails);
         }
         if !fits(&caps) {
             return Err(format!("no bucket can hold a piece of {s:?} (made {caps:?})"));
@@ -523,7 +528,7 @@ impl Cache {
             self.buckets.remove(lru);
         }
         let session = make(&self.path, &caps)?;
-        let b = self.bind(session, caps)?;
+        let b = self.bind(session, caps, mem)?;
         self.buckets.push(b);
         self.built += 1;
         let n = self.buckets.len() - 1;
@@ -531,7 +536,8 @@ impl Cache {
         Ok(n)
     }
 
-    fn bind(&self, session: Session, caps: Caps) -> Result<Bucket, String> {
+    /// `mem`: a memory network's key / value row floats and `mn_val`'s width.
+    fn bind(&self, session: Session, caps: Caps, mem: Option<(usize, usize)>) -> Result<Bucket, String> {
         let pinned = Allocator::new(&session, MemoryInfo::new(AllocationDevice::CUDA_PINNED, 0, AllocatorType::Device, MemoryType::CPUOutput).map_err(oerr)?).map_err(oerr)?;
         let mut binding = session.create_binding().map_err(oerr)?;
         let i64t = |n: usize| Tensor::<i64>::new(&pinned, [n]).map(Buf::I64).map_err(oerr);
@@ -565,21 +571,30 @@ impl Cache {
             inputs.push(("s_cap", i32t(caps.s)?));
             inputs.push(("m_cap", i32t(caps.mr)?));
         }
-        if caps.mem > 0 {
-            // (a memory network's capacities, zero-core docs/az.md 88: only their lengths are read)
+        let fm = |n: usize, w: usize| Tensor::<f32>::new(&pinned, [n, w]).map(Buf::F32).map_err(oerr);
+        let mem = if caps.mem > 0 { Some(mem.ok_or("a memory bucket without the memory's sizes")?) } else { None };
+        if let Some((kv, w)) = mem {
+            // (a memory network's, zero-core docs/az.md 88: `mem_cap` - only its length is read - and the memory inputs)
             inputs.push(("mem_cap", i32t(caps.mem)?));
-            if caps.mr > 0 {
-                inputs.push(("tk_cap", i32t(caps.nk)?));
-            }
+            inputs.push(("mn_seg", i32t(caps.nn)?));
+            inputs.push(("mn_slot_hi", i32t(caps.nn)?));
+            inputs.push(("mn_slot_lo", i32t(caps.nn)?));
+            inputs.push(("mn_val", fm(caps.nn, w)?));
+            inputs.push(("mc_kv", fm(caps.nc, kv)?));
+            inputs.push(("m_off", i64t(b + 1)?));
+            inputs.push(("m_ref", i64t(caps.nm)?));
         }
-        let f2 = |w: usize| Tensor::<f32>::new(&pinned, [b, w]).map(Buf::F32).map_err(oerr);
-        let outputs: Vec<(&'static str, Buf)> = vec![
+        let f2 = |w: usize| fm(b, w);
+        let mut outputs: Vec<(&'static str, Buf)> = vec![
             ("policy", f2(self.actions)?),
             ("value", f2(zero_search::MAX_SEATS)?),
             ("margin", f2(zero_search::MAX_SEATS)?),
             ("aux", f2(self.aux_w.max(1))?),
             ("refused", i64t(b)?),
         ];
+        if let Some((kv, _)) = mem {
+            outputs.push(("mn_kv", fm(caps.nn, kv)?));
+        }
         let pinned_only = std::env::var("ZERO_WORKER_CUDA_GRAPHS_PINNED").as_deref() == Ok("1");
         let cuda = Allocator::new(&session, MemoryInfo::new(AllocationDevice::CUDA, self.ord, AllocatorType::Device, MemoryType::Default).map_err(oerr)?).map_err(oerr)?;
         let twin = |b: &Buf| -> Result<Buf, String> {
@@ -609,7 +624,6 @@ impl Cache {
             }
             .map_err(|e| format!("bind {name}: {e}"))?;
         }
-        let mut outputs = outputs;
         let names: Vec<&'static str> = outputs.iter().map(|(n, _)| *n).collect();
         let targets: Vec<&mut Buf> = if pinned_only { outputs.iter_mut().map(|(_, b)| b).collect() } else { dev_out.iter_mut().collect() };
         for (name, buf) in names.into_iter().zip(targets) {
@@ -624,11 +638,12 @@ impl Cache {
     }
 
     /// The graph's outputs for piece `p` (its own rows only): (policy [n A], value [n 8], margin [n 8], aux [n W],
-    /// refused [n]).
+    /// refused [n], a memory network's mn_kv [NN 2dm] of the piece's new memory tokens - empty without memory).
     #[allow(clippy::type_complexity)]
-    pub fn run(&mut self, p: &Piece, make: &dyn Fn(&Path, &Caps) -> Result<Session, String>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<i64>), String> {
+    pub fn run(&mut self, p: &Piece, make: &dyn Fn(&Path, &Caps) -> Result<Session, String>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<i64>, Vec<f32>), String> {
         let s = p.sizes();
-        let i = self.bucket_for(&s, make)?;
+        let mem = p.memory.as_ref().map(|m| (m.kv, m.width));
+        let i = self.bucket_for(&s, mem, make)?;
         let caps = self.buckets[i].caps;
         let q = pad(p, &caps, &self.tails, self.actions, &self.pad_features)?;
         if let Ok(d) = std::env::var("ZERO_WORKER_CUDA_GRAPHS_DUMP") {
@@ -642,6 +657,8 @@ impl Cache {
             }
         }
         let bk = &mut self.buckets[i];
+        let none = crate::memcache::MemFeeds::default();
+        let mf = q.memory.as_ref().map_or(&none, |m| &m.feeds);
         for (name, buf) in bk.inputs.iter_mut() {
             match *name {
                 "x_ptr" => buf.write_i64(&q.x_ptr)?,
@@ -662,7 +679,14 @@ impl Cache {
                 "ov_col" => buf.write_i32(&q.ov_col)?,
                 "ov_slot_hi" => buf.write_i32(&q.ov_slot_hi)?,
                 "ov_slot_lo" => buf.write_i32(&q.ov_slot_lo)?,
-                "t_cap" | "s_cap" | "m_cap" | "mem_cap" | "tk_cap" => {}
+                "mn_seg" => buf.write_i32(&mf.mn_seg)?,
+                "mn_slot_hi" => buf.write_i32(&mf.mn_slot_hi)?,
+                "mn_slot_lo" => buf.write_i32(&mf.mn_slot_lo)?,
+                "mn_val" => buf.write_f32(&mf.mn_val)?,
+                "mc_kv" => buf.write_f32(&mf.mc_kv)?,
+                "m_off" => buf.write_i64(&mf.m_off)?,
+                "m_ref" => buf.write_i64(&mf.m_ref)?,
+                "t_cap" | "s_cap" | "m_cap" | "mem_cap" => {}
                 other => return Err(format!("input {other}")),
             }
         }
@@ -690,7 +714,11 @@ impl Cache {
             Buf::I64(t) => t.extract_tensor().1[..n].to_vec(),
             _ => Vec::new(),
         };
-        Ok((pol, val, mar, aux, refused))
+        let mn_kv = match (bk.outputs.get(5), p.memory.as_ref()) {
+            (Some((_, Buf::F32(t))), Some(m)) => t.extract_tensor().1[..s.nn * m.kv].to_vec(),
+            _ => Vec::new(),
+        };
+        Ok((pol, val, mar, aux, refused, mn_kv))
     }
 }
 
@@ -700,7 +728,7 @@ mod tests {
 
     fn tails() -> Tails {
         // the legacy network's: segments 2, 3 (281 floats, 32 slots), 4 (64, 16), 5 (438, 8), 6 (271, 4), 7 (64, 64), 8 (56, 4)
-        Tails(vec![(2, 281, 32), (3, 281, 32), (4, 64, 16), (5, 438, 8), (6, 271, 4), (7, 64, 64), (8, 56, 4)], vec![])
+        Tails(vec![(2, 281, 32), (3, 281, 32), (4, 64, 16), (5, 438, 8), (6, 271, 4), (7, 64, 64), (8, 56, 4)])
     }
 
     #[test]
@@ -775,34 +803,37 @@ mod tests {
         let fq = pad(&pf, &fc, &t, 1024, &free).unwrap();
         assert_eq!(fq.sizes(), fc);
         assert!(fq.x_idx[3..].iter().all(|i| free.contains(i)));
-        // a memory network's (zero-core docs/az.md 88): the tail padding's bulk memory tokens (its floats the widest
-        // memory segment's), M within MEM_SLACK, the fixed graph's NK room for the piece's trunk tail tokens and the
-        // padding's; a memory bucket never holds a piece without memory or the reverse
-        let tm = Tails(t.0.iter().copied().chain([(9, 12, MEM_PAD_ROW), (10, 20, MEM_PAD_ROW)]).collect(), vec![9, 10]);
-        assert_eq!(tm.mem_width(), Some(20));
-        assert_eq!(tm.trunk_in(&[9, 2, 10, 10, 4]), 2);
-        let pm = Piece { mem: 40, nk: 1, ..pf.clone() };
+        // a memory network's (zero-core docs/az.md 88): M within MEM_SLACK, NN one padding token over the piece's, NC
+        // and NM at least the piece's; a memory bucket never holds a piece without memory or the reverse; the padding
+        // keeps the real rows' references (those to new tokens moved past the padding cached rows)
+        let mut f = crate::memcache::MemFeeds::default();
+        f.mn_seg = vec![9, 10];
+        f.mn_slot_hi = vec![0, 0];
+        f.mn_slot_lo = vec![3, 1];
+        f.mn_val = vec![0.5; 2 * 20];
+        f.mc_kv = vec![0.25; 3 * 8];
+        f.m_off = vec![0, 3, 5];
+        f.m_ref = vec![0, 3, 4, 2, 4];
+        let pm = Piece { mem: 40, memory: Some(MemPiece { kv: 8, width: 20, seg0: 9, feeds: f }), ..pf.clone() };
         let ms = pm.sizes();
-        let mut mc = Caps::for_piece(&ms, 2);
-        fit_memory(&mut mc, &ms, &tm);
-        assert!(mc.holds(&ms, &tm, 2) && mc.mem == 64 && mc.nk == 64 && mc.l == ms.l + 20 * (mc.nt - ms.nt), "{mc:?}");
-        let plan = tail_plan(mc.nt - ms.nt, mc.l - ms.l, &tm, mc.b - ms.b).unwrap();
-        assert!(tm.trunk_in(&plan) < 16, "{plan:?}");
-        assert!(!Caps { mem: 40 + MEM_SLACK + 1, ..mc }.holds(&ms, &tm, 2) && Caps { mem: 40 + MEM_SLACK, ..mc }.holds(&ms, &tm, 2));
-        assert!(!Caps { mem: 39, ..mc }.holds(&ms, &tm, 2));
-        assert!(!Caps { nk: 1 + tm.trunk_in(&plan) - 1, ..mc }.holds(&ms, &tm, 2));
-        assert!(!mc.holds(&fs, &tm, 2) && !fc.holds(&ms, &tm, 2));
-        let mq = pad(&pm, &mc, &tm, 1024, &free).unwrap();
+        assert_eq!((ms.nn, ms.nc, ms.nm), (2, 3, 5));
+        let mc = Caps::for_piece(&ms, 2);
+        assert!(mc.holds(&ms, &t, 2) && mc.mem == 64 && mc.nn == 64 && mc.nc == 64 && mc.nm == 64, "{mc:?}");
+        assert!(!Caps { mem: 40 + MEM_SLACK + 1, ..mc }.holds(&ms, &t, 2) && Caps { mem: 40 + MEM_SLACK, ..mc }.holds(&ms, &t, 2));
+        assert!(!Caps { mem: 39, ..mc }.holds(&ms, &t, 2));
+        assert!(!Caps { nn: 2, ..mc }.holds(&ms, &t, 2) && Caps { nn: 3, ..mc }.holds(&ms, &t, 2));
+        assert!(!Caps { nc: 2, ..mc }.holds(&ms, &t, 2) && !Caps { nm: 4, ..mc }.holds(&ms, &t, 2));
+        assert!(!mc.holds(&fs, &t, 2) && !fc.holds(&ms, &t, 2));
+        let mq = pad(&pm, &mc, &t, 1024, &free).unwrap();
         assert_eq!(mq.sizes(), mc);
-        // (each padding row's tokens sorted by segment: its memory tokens last)
-        for r in pm.n_players.len()..mc.b {
-            let (a, z) = (mq.t_off[r] as usize, mq.t_off[r + 1] as usize);
-            assert!(mq.t_seg[a..z].windows(2).all(|w| w[0] <= w[1]));
-        }
-        let sp = Piece { mem: 16, nk: 1, ..p.clone() };
-        let mut sc = Caps::for_piece(&sp.sizes(), 0);
-        fit_memory(&mut sc, &sp.sizes(), &tm);
-        assert!(sc.holds(&sp.sizes(), &tm, 0) && sc.mem == 32 && sc.nk == 0, "{sc:?}");
+        let qf = &mq.memory.as_ref().unwrap().feeds;
+        assert_eq!(&qf.m_ref[..5], &[0, 64, 65, 2, 65]);
+        assert_eq!(&qf.m_off[..3], &[0, 3, 5]);
+        assert_eq!(*qf.m_off.last().unwrap() as usize, mc.nm);
+        assert!(qf.m_ref[5..].iter().all(|&r| r == 66) && qf.mn_seg[2..].iter().all(|&g| g == 9));
+        assert!(qf.m_off.windows(2).all(|w| w[1] - w[0] <= mc.mem as i64));
+        assert_eq!((qf.mn_val.len(), qf.mc_kv.len()), (64 * 20, 64 * 8));
+        assert!(pad(&pf, &mc, &t, 1024, &free).is_err() && pad(&pm, &fc, &t, 1024, &free).is_err());
         // padding non-zeros on global features only, options distinct within a row
         assert!(q.x_idx[3..].iter().all(|&i| i < 20_000));
         for r in 2..caps.b {
