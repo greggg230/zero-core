@@ -10985,8 +10985,9 @@ uses, so the per-token function and the read are the same code. The budget is in
 cleared at once; new weights clear it. With no padding in a chunk the read uses SDPA's unmasked kernel. Training's
 sparse memory (`data.Window.batch`) is embedded one segment at a time at its own width (`_memory_embed_sparse`), the
 same sums. Tests: tests/test_memkv.py. Measured (EoE, CPU): hit rate 99.7%; self-play x0.57 -> x0.60 of the network
-without history (0.0 difference on identical batches); training x0.40 -> x0.46. `TokenGraphRunner` (CUDA graphs) has
-no memory support: a memory network's torch evaluator runs eager.
+without history (0.0 difference on identical batches); training x0.40 -> x0.46. `TokenGraphRunner` (CUDA graphs) takes
+memory networks since 2026-12-13 (below); before, a memory network's torch evaluator ran eager (a graph capture of it
+failed).
 
 The cache's pool is kept per device, and the device is compared normalised (`memkv._device`: 'cuda' without an index
 is the current device, cuda:0). Before that fix, an evaluator on 'cuda' (the run's evaluations: `infer_device`
@@ -10995,6 +10996,45 @@ each batch, every memory token was embedded again, and the per-token host work r
 evaluations (vs the heuristic, the deck choice, real decks, Elo) ran about 20 times slower than eoe3's, and so did
 local CUDA self-play. CPU evaluators were never affected (all the measurements above are CPU). `stats()['resets']`
 counts the pools made (1 in a healthy run). Test: test_cache_keeps_its_tokens_on_cuda (CUDA only).
+
+**The CUDA graphs of a memory network (`TokenGraphRunner`, 2026-12-13).** Why: an evaluation's driver batches are tiny
+(mtg-zero's eoe4 real-decks evaluation: 1.0-1.7 rows a batch), so eager pays a fixed ~15-19 ms a batch on CUDA in
+kernel launches (mtg-zero ENGINE.md 287.17); a replayed graph pays one launch.
+- What: each launch splits the batch's memory off its tail with the evaluator's cache (`prepare(..., host_full=True)`:
+  the trunk's tail, the keys / values source `src` [S, 2 dm] and each row's references, numpy [B, M]); the trunk's tail
+  goes through the graphs as any tail (43.7). The rows of `src` the batch uses (U of them) are copied by one
+  `index_select` on the device stream into a graph-owned buffer (row 0 the null slot's zeros, never written; padding
+  rows gather `src`'s zero row 0) just before the replay, and each row's references, renumbered into that buffer (-1
+  padding; padding rows all -1), go up with the graph's other integer inputs. The graph runs `forward_static(...,
+  mem={'kv', 'full'})`. Graphs are keyed by (rows, tokens, trunk tail tokens, overrides, Mp, Sp): Mp = M and Sp - 1 =
+  U padded to `tail_bucket`'s steps (0 or 16 * 2^k). The graphs never read the cache's pool: it grows into new tensors,
+  is replaced on a clear or a full budget, and its rows are copied out in stream order before any later call can
+  touch them. A row is long (`LONG_T`, eager beside the graphs) by its trunk tokens only; long rows run eager with
+  the same `src` and their references. `token_chunks` counts trunk tokens.
+- The cache's new tokens are embedded by graphs too (`_mem_embed`, prepare's `embed`): `memory_kv_groups` of one
+  segment's tokens padded to `tail_bucket`'s steps (a zero token at the segment's first slot), captured per (segment,
+  padded count) - the eager cache's function on more rows. The cache's uploads go through pinned memory without
+  waiting (`memkv._up`; a pageable copy waited for every graph in flight); the eager evaluator's values are unchanged.
+- `memory_cache_mb` 0 with graphs: a cache per batch (each distinct token embedded once in the batch, nothing kept).
+- Two fixes in `net.py` that only the graphs reach: the trunk tail's "no memory token" flag is not read inside a capture
+  (reading it invalidated the capture), and `_identity_digits` refuses a negative index (the static tail embedding
+  decodes every identity layout on every tail token; another segment's floats at those columns made a negative,
+  unused index that still faulted the gather). Neither changes an answer that ran before.
+- Off by default as before: token graphs are opt-in (`graphs`, ZERO_TOKEN_GRAPHS=1); eager evaluation is unchanged.
+- Exact to float32 rounding against the eager evaluator with its cache: tests/test_memkv_graphs.py (CUDA only):
+  growing histories with a row in four without memory and trunk tail tokens and overrides beside the memory, dense
+  and sparse batches, the identity layout; a batch with no memory at all (M 0, S 1) and a memory-only tail; the cache
+  cleared between calls, new weights, a budget that empties every call, no cache; two launches in flight with the
+  cache cleared and grown between them; long rows; chunks. eoe4's iteration 0 on 40 recorded evaluation calls: max
+  difference 7.6e-6 against eager.
+- Measured (the desktop's GPU, beside a live training run, below normal; mtg-zero ENGINE.md 287.18): the 40 recorded
+  calls (2-3 rows, replayed in order, each call waited for) 18.7 ms a call eager -> 3.2 ms through the graphs (the
+cache warm), 22.5 -> 4.4 ms with the cache emptied before each pass (the new tokens' graphs: 7.0 ms without them); a
+real-decks evaluation of iteration 0 (2 pools x 2 games, 4 search threads, 2 groups, sims 32) 1,191 s -> 176 s, the
+same games and results, 75,316 leaves either way: eager 15.4 ms a leaf (19 ms a batch), the graphs 2.1 ms a leaf
+(3.7 ms a batch of 1.7 rows; hit rate 99.66%, 28 graphs). eoe3's network without memory replayed at ~1 ms a batch.
+What is left a batch (a 1-pool run, phases timed): the cache's `prepare` on the host ~1.3 ms (hashing, the run memo,
+compares: numpy), the launch's packing ~1 ms, the device ~1 ms (64 padded rows; 8 rows would save ~25%).
 
 ### 88.8 Sparse memory tokens in the driver's batches
 
