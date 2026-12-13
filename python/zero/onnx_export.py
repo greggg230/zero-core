@@ -431,6 +431,35 @@ def _optional_input(model, name, value):
     model.graph.initializer.append(numpy_helper.from_array(np.asarray(value, np.int64), name))
 
 
+SIZE_INDEX = 'zero_size_index'   # (`size_gathers`' index initializer: int64 0)
+
+
+def size_gathers(model):
+    """Every batch size the graph reads off an input's shape - the exporter's `Squeeze(Shape(x, start=k, end=k + 1))`,
+    a scalar - read by `Gather(Shape(...), 0)` instead: the same int64 scalar, no alias -> the rewrites made. In place.
+
+    Why (docs/az.md 88.2, the GPU bullet): ONNX Runtime 1.24.4's CUDA provider runs a Shape node on the CUDA stream with
+    its output in host memory, and Squeeze is an alias kernel (its output is its input's buffer); with the CUDA and CPU
+    streams both in a session, the allocation planner's multi-stream reuse pass handed such a size scalar's buffer to
+    another host scalar while the size was still to be read (the fixed graph's arange over the non-zeros came out
+    nnz + 5 B long: "Shape mismatch attempting to re-use buffer" at its Gather; the static graph answered wrongly with no
+    error). A Gather is no alias: the scalar keeps a buffer of its own. Measured on the CUDA pack (an RTX 5090): every
+    fixed / static graph run with dynamic shapes (no CUDA graphs) failed or answered wrongly before, passed after; with
+    the dimensions fixed (CUDA graphs) the shapes fold to constants either way."""
+    from onnx import helper, numpy_helper
+    g = model.graph
+    shape_out = {o for n in g.node if n.op_type == 'Shape' for o in n.output}
+    n_done = 0
+    for i, n in enumerate(g.node):
+        if n.op_type != 'Squeeze' or n.domain not in ('', 'ai.onnx') or n.input[0] not in shape_out:
+            continue
+        g.node[i].CopyFrom(helper.make_node('Gather', [n.input[0], SIZE_INDEX], list(n.output), name=n.name, axis=0))
+        n_done += 1
+    if n_done:
+        g.initializer.append(numpy_helper.from_array(np.asarray(0, np.int64), SIZE_INDEX))
+    return n_done
+
+
 def _cumsum0(v, blocked=False):
     """`v.cumsum(0)` of a 1-d integer tensor. `blocked` (the fast graph's, docs/az.md 66): in two levels - running sums
     within blocks of CUMSUM_BLOCK elements (`v` zero-padded to whole blocks), then over the blocks' totals, added back -,
@@ -2753,7 +2782,8 @@ def export(net, path, packing='packed', extra=None, opset=OPSET, make_portable=T
                                  **({'custom_translation_table': table} if table else {}))
     meta = meta_of(extra)
     return _save(prog.model_proto, meta, path, opset, make_portable, attention=attention if mod_fused(attention) else None,
-                 gelu=bool(fast), instance='fixed' if fast == 'fixed' else fast is True)
+                 gelu=bool(fast), instance='fixed' if fast == 'fixed' else fast is True,
+                 sizes=fast in ('fixed', 'static') and 'memory' in meta)
 
 
 def fast_attention(attention, fast):
@@ -3165,9 +3195,10 @@ def opset17(model):
     return stats
 
 
-def _save(model, meta, path, opset, make_portable, int32=True, attention=None, gelu=False, instance=True):
+def _save(model, meta, path, opset, make_portable, int32=True, attention=None, gelu=False, instance=True, sizes=False):
     """The exported model with its metadata (`fused_attention`'s, then with `gelu` (the fast graph's) `fuse_gelu`'s and
-    `layernorm_instance`'s rewrites, then `portable`'s; the
+    `layernorm_instance`'s rewrites, with `sizes` (a memory network's fixed / static graph) `size_gathers`', then
+    `portable`'s; the
     exporter's annotations stripped; `int32_slices` then `check_int32`; `opset17` for opset 17), checked, written
     atomically -> the metadata."""
     import onnx
@@ -3183,6 +3214,8 @@ def _save(model, meta, path, opset, make_portable, int32=True, attention=None, g
             layernorm_instance(model)
             if instance != 'fixed':
                 _optional_input(model, 't_align', 1)     # (the fast graph's optional input: default 1, docs/az.md 66)
+    if sizes:
+        size_gathers(model)       # (docs/az.md 88.2: ONNX Runtime 1.24.4's CUDA planner and the sizes' Squeeze aliases)
     meta['opset'] = str(opset)
     if make_portable:
         portable(model)
