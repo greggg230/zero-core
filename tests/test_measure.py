@@ -298,6 +298,25 @@ def test_heldout_on_sparse_shards(base_run, tmp_path):
                                                                            if k not in ('set', 'seconds')}
 
 
+def test_heldout_make_keeps_the_game_layout(base_run, tmp_path, monkeypatch):
+    """docs/az.md 73: a held-out set of an aliased game's shards keeps their layout record - without it the set reads as
+    the name's older game and the run refuses it (MTG Zero's `mtg_eoe` layout 7 read as `mtg_eoe_v6`)."""
+    from zero import heldout, package
+    from zero.data import read_shard, shard_paths, write_shard
+    monkeypatch.setattr(package.CORE, 'game_aliases', {'toy_match': {'layout': 1, 'before': 'toy'}})
+    sd = tmp_path / 'iter_0003'
+    os.makedirs(sd)
+    for p in shard_paths(str(base_run / 'base' / 'data' / 'iter_0003')):
+        s = read_shard(p)
+        meta = s.pop('meta')
+        write_shard(str(sd / os.path.basename(p)), s, dict(meta, game='toy_match', game_layout=1))
+    heldout.make([str(sd)], str(tmp_path / 'ho.npz'), rows=40, seed=1)
+    m = read_shard(str(tmp_path / 'ho.npz'))['meta']
+    assert (m['game'], m.get('game_layout')) == ('toy_match', 1)
+    assert heldout.HeldOut([str(tmp_path / 'ho.npz')], game='toy_match').game == 'toy_match'
+    # the toy's own set (no alias): no layout record written
+    assert 'game_layout' not in read_shard(str(base_run / 'ho.npz'))['meta']
+
 def test_heldout_make_losses_and_guards(base_run, tmp_path):
     from zero import heldout
     from zero.data import Window, read_shard
