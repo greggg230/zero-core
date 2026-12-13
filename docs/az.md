@@ -10876,10 +10876,45 @@ the tail CSR, split in the graph) is refused by the worker and the parity feeder
 * **GPU.** With the first interface (CUDA pack, ORT 1.24.4, `zw_probe`'s self-test against torch, a toy memory
   network): the default graph, the fixed graph with CUDA graphs (fp32 5e-7, fp16 2e-3) and the static graph passed; the
   fast graphs (`fast`, `fast-matmul`, fp16 too) failed on CUDA and DirectML (a buffer-shape mismatch whenever T
-  depended on the memory). Version 2 has no data path from the memory to T, which was that failure's condition, but no
-  GPU has run it yet: `tests/test_onnx_memory_gpu.py` (opt-in, `ZERO_TEST_GPU=cuda|dml`) runs every variant a farm
-  release may name (default, `fast`, `fast-matmul`, `fast-fixed`, `static`; fp32 and fp16) on the provider against
-  torch. Until it passes, a memory network's CUDA variant is `fixed` / `fixed-fp16` and DirectML serves none.
+  depended on the memory). Version 2 has no data path from the memory to T, which was that failure's condition.
+  `tests/test_onnx_memory_gpu.py` (opt-in, `ZERO_TEST_GPU=cuda|dml`) runs every variant a farm release may name
+  (default, `fast`, `fast-matmul`, `fast-fixed`, `static`; fp32 and fp16) on the provider against torch, in a session
+  built as the worker's (memory pattern off, deterministic, TF32 off); `ZERO_TEST_WORKER` / `ZERO_TEST_WORKER_RUNTIME`
+  run the worker's own `probe-providers` on the fixed graph of a memory-only-tail network (fp32, fp16).
+* **The batch sizes by Gather, not a Squeeze alias** (`onnx_export.size_gathers`, a memory network's graphs, 2026-12-13).
+  *Why:* eoe4's GPU check (mtg-zero ENGINE.md 287.15) failed `fixed` and `fixed-fp16` on CUDA (fp32 too): "Shape
+  mismatch attempting to re-use buffer. {4815} != {11785}" at the Gather `node_index_select` (`_csr_rows`' arange over
+  the non-zeros). The cause is ONNX Runtime 1.24.4's, not the memory's: a graph reads each batch size off an input's
+  shape as `Squeeze(Shape(x))`; the CUDA provider runs Shape on the CUDA stream with its output in host memory and
+  Squeeze is an alias kernel, and the allocation planner's multi-stream reuse pass (a session with CUDA and CPU nodes)
+  gave that size's host buffer to another host scalar while the size was still to be read - nnz was overwritten by
+  nnz + 5 B (the next node's sum) before the Range read it, so the arange came out nnz + 5 B long. Memory reuse off,
+  the size kept alive as an output, a late reader of it, or a Gather in place of its Squeeze each ended it (probed one by
+  one on a toy: of the graph's scalars and the arange's ancestors, only the nnz size and its Shape mattered); the
+  declared shapes are all right (every value_info checked against the run, on the CPU and on CUDA). The fixed and static
+  graphs exist for CUDA graphs, where the dimensions are fixed and the shapes fold to constants; EoE's layout 7 (a
+  memory-only tail) is the first network the worker runs them for without CUDA graphs (`cudagraph::Tails` finds no
+  tail segment to pad with: "no CUDA graphs: metadata tails: no tail segment with slots and floats"), so with dynamic
+  shapes, the planner's path. *What:* `export` rewrites every `Squeeze` whose input is a Shape's output into
+  `Gather(shape, zero_size_index, axis 0)` (the same int64 scalar; no alias, so a buffer of its own), for a memory
+  network's graphs (metadata `memory`): the fixed and static graphs, which failed, and the default, fast and
+  fast-matmul graphs, whose float16 copies are as exposed (the toy's fast fp16 failed at its policy Slice, {60,16} !=
+  {61,16}). Exports of networks without memory are byte-identical (`size_gathers` never runs for them). *Measured*
+  (the CUDA pack, an RTX 5090, dynamic shapes; onnxruntime-gpu 1.24.4 and the worker's `probe-providers`): before, the
+  toy memory network's fixed graph failed every call, its static graph refused ~70% of rows with no error (wrong
+  answers), its fast fp16 copy failed; the toy *without* memory fails the same way in the fixed graph and answers wrongly
+  in the static one (0.45 on the priors) when run without CUDA graphs - not a farm path, so left as it is (byte-identical
+  rule). After, on the toy (sizes 1, 7, 64; 64-row chunks against torch): default, fast, fast-matmul, fast-fixed and
+  static pass in fp32 (<= 5e-7 against the CPU) and fp16 (copies by the farm's converter). eoe4's iteration 0 (the
+  worker of release 0f1acbbd, its CUDA pack, `probe-providers --reps 2`): `fixed` PASS (max abs 1.3e-6, deterministic),
+  `fixed-fp16` PASS (3.0e-3), `gpu=fp16` and `fast` PASS as before. *Tests:*
+  `test_batch_sizes_read_without_an_alias` (structural, CPU: no alias reads a Shape's output in any memory graph; size
+  Gathers present; never run for a network without memory), the parity tests (answers unchanged), and the GPU test's
+  worker probe (fails without the rewrite, passes with it). *Not this fix:* onnxruntime-gpu 1.24.4's own float16
+  converter (`to_float16` uses the installed onnxruntime's) writes copies of these graphs that are wrong on the CPU too:
+  the GPU test skips such a copy; convert with the farm's onnxruntime. And the worker's CUDA-graph buckets refuse the
+  toy memory network's pieces ("no bucket can hold a piece", mem 16 against a bucket made at 32, before and after this
+  change): the fixed graph of a memory network with trunk tail tokens does not run with CUDA graphs yet.
 * **float16, all fast / fixed graphs (a fix, not memory's):** `to_float16` turned psi's `hi * 65536` to float16, which
   overflows (and the converter clipped the constant to 10000): position embeddings of slot offsets >= 2^16 were inf or
   wrong in every fp16 fast / fixed graph. `_fp32_logs` keeps that log2 chain in float32. fp32 exports are byte-identical;

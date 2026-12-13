@@ -504,6 +504,40 @@ def test_nothing_of_the_memory_reaches_the_first_attention(tmp_path, graph):
     assert set(OX.MEM_KV_INPUTS) <= ancestors([o.name for o in g.output])
 
 
+@pytest.mark.parametrize('graph', ['', 'fast', 'fast-matmul', 'fast-fixed', 'static'])
+def test_batch_sizes_read_without_an_alias(tmp_path, graph, monkeypatch):
+    """Structural (docs/az.md 88.2, the GPU bullet; `onnx_export.size_gathers`): in a memory network's graphs no Squeeze
+    reads a Shape's output - every batch size read off an input's shape is a Gather(Shape, 0), a scalar with a buffer of
+    its own. A Squeeze there is an alias of the Shape's host output, and ONNX Runtime 1.24.4's CUDA planner (CUDA and
+    CPU streams in one session) gave such a size's buffer to another scalar while the size was live: the fixed graph
+    failed ("Shape mismatch attempting to re-use buffer"), the static graph answered wrongly, the fast graph's float16
+    copy failed (dynamic shapes, measured on the CUDA pack). The answers are the parity tests'. A network without memory
+    exports as before: `size_gathers` never runs for it (its exports byte-identical)."""
+    import onnx
+    from onnx import numpy_helper
+    net = mem_net(MEM)
+    attention, fast = OX.graph_options(graph)
+    path = str(tmp_path / 'm.onnx')
+    OX.export(net, path, 'packed', {'checkpoint': 'toy'}, attention=attention, fast=fast)
+    g = onnx.load(path).graph
+    prod = {o: n for n in g.node for o in n.output}
+    init = {i.name: i for i in g.initializer}
+    reads = [n for n in g.node for i in n.input[:1] if i in prod and prod[i].op_type == 'Shape']
+    assert not [n.name for n in reads if n.op_type in ('Squeeze', 'Unsqueeze', 'Reshape', 'Flatten', 'Identity')]
+    sizes = [n for n in reads if n.op_type == 'Gather' and n.input[1] == OX.SIZE_INDEX]
+    assert len(sizes) >= 4                                  # (B, nnz, the tail's and the memory's lengths at least)
+    assert numpy_helper.to_array(init[OX.SIZE_INDEX]).tolist() == 0
+    assert all(next(a.i for a in n.attribute if a.name == 'axis') == 0 for n in sizes)
+
+    def refuse(model):
+        raise AssertionError('size_gathers ran on a network without memory')
+    monkeypatch.setattr(OX, 'size_gathers', refuse)
+    plain = rand_net(TOY_TAIL_TOKENS, seed=3)
+    OX.export(plain, str(tmp_path / 'p.onnx'), 'packed', {'checkpoint': 'toy'}, attention=attention, fast=fast)
+    gp = onnx.load(str(tmp_path / 'p.onnx')).graph
+    assert OX.SIZE_INDEX not in {i.name for i in gp.initializer}
+
+
 # a memory network whose every tail segment is a memory segment, without option pointers (EoE's layout 7): the items a
 # head segment only, hist and pre its tail
 MEM_ONLY = dict(TOY_TAIL_TOKENS, option_pointers=False,
