@@ -46,9 +46,9 @@ def mem_net(layout, seed=3):
     return net
 
 
-def with_memory(d, seed, p_mem=0.7):
+def with_memory(d, seed, p_mem=0.7, segs=(2, 3)):
     """`toy_batch`'s rows with memory tokens after each row's tail (hist: 1-6 tokens, pre: 0-3, with p_mem; slots
-    sorted, some large)."""
+    sorted, some large); `segs` the hist and pre segments' indexes."""
     rng = np.random.default_rng(seed)
     B = len(d['t_off']) - 1
     vo = np.concatenate([[0], np.cumsum([WIDTHS[int(s)] for s in d['t_seg']])])
@@ -61,7 +61,7 @@ def with_memory(d, seed, p_mem=0.7):
         if rng.random() < p_mem:
             for s, k in ((2, int(rng.integers(1, 7))), (3, int(rng.integers(0, 4)))):
                 for sl in sorted(rng.choice(np.array([0, 1, 2, 3, 5, 8, 13, 100, 70000, (1 << 32) - 1]), k, replace=False)):
-                    seg.append(s)
+                    seg.append(segs[s - 2])
                     slot.append(int(sl))
                     val.extend(rng.normal(size=WIDTHS[s]).astype(np.float32))
         t_off.append(len(seg))
@@ -502,3 +502,97 @@ def test_nothing_of_the_memory_reaches_the_first_attention(tmp_path, graph):
     assert 'x_val' in up and 't_off' in up
     assert not up & set(OX.MEM_KV_INPUTS), sorted(up & set(OX.MEM_KV_INPUTS))
     assert set(OX.MEM_KV_INPUTS) <= ancestors([o.name for o in g.output])
+
+
+# a memory network whose every tail segment is a memory segment, without option pointers (EoE's layout 7): the items a
+# head segment only, hist and pre its tail
+MEM_ONLY = dict(TOY_TAIL_TOKENS, option_pointers=False,
+                segments=[{k: v for k, v in TOY_TAIL_TOKENS['segments'][0].items() if k != 'tail'}, HIST, PRE])
+MEM_ONLY_WIDTHS = {0: 16, 1: 4, 2: 6}
+
+
+@pytest.mark.parametrize('graph', ['default', 'fast'])
+def test_memory_only_tail_pruned_graph(tmp_path, graph, monkeypatch):
+    """A network whose tail is all memory and that has no option pointers (docs/az.md 88, `ZeroOnnx2.mem_only`): its
+    default and fast graphs leave the trunk's tail out - fewer nodes, the same interface - and answer as the full graph
+    (`PRUNE_TAIL` False) does on random EoE-like batches: memory tokens fed new, cached and mixed, rows without memory;
+    `refused` the same on batches the network refuses (memory or other tokens in the tail, floats that do not fit the
+    widths, overrides, a bad reference); torch's answers within 2e-5."""
+    import onnx
+    import onnxruntime as ort
+    net = rand_net(MEM_ONLY, seed=5)
+    assert net.mem == [1, 2] and net.tails == [1, 2] and not net.option_pointers
+    with torch.no_grad():
+        for xb in net.xblocks:
+            xb.o.weight.normal_(0, 0.3)
+    path, meta = export(net, tmp_path, graph)
+    full = str(tmp_path / f'{graph}-full.onnx')
+    with monkeypatch.context() as m:
+        m.setattr(OX.ZeroOnnx2, 'PRUNE_TAIL', False)
+        meta_full = OX.export(net, full, 'packed', {'checkpoint': 'toy'}, fast=GRAPHS[graph])
+    assert meta == meta_full
+    ga, gb = onnx.load(path).graph, onnx.load(full).graph
+    assert [i.name for i in ga.input] == [i.name for i in gb.input]
+    assert [o.name for o in ga.output] == [o.name for o in gb.output]
+    assert len(ga.node) < len(gb.node) - 40, (len(ga.node), len(gb.node))
+    sa, sb = (ort.InferenceSession(p, providers=['CPUExecutionProvider']) for p in (path, full))
+    sizes = OP.graph_sizes(sa)
+    assert sizes['memory'] == [1, 2]
+
+    def rows_of(B, seed, p_mem):
+        d = with_memory(toy_batch(B, seed=seed, p_tail=0.0, p_mark=0.0, p_gen=0.0), seed=seed + 1, p_mem=p_mem,
+                        segs=(1, 2))
+        return gate_rows(net, d, kinds_of(B, seed))
+
+    rng = np.random.default_rng(9)
+    batches = [rows_of(1, 70, 1.0), rows_of(7, 71, 0.7), rows_of(64, 72, 0.8), rows_of(40, 73, 0.0)]
+    for rows in batches:
+        f = OP.feeds(rows, v2=sizes)
+        assert len(f['t_seg']) == 0                              # (every memory token apart from the tail)
+        oa, ob = sa.run(None, f), sb.run(None, f)
+        assert not np.asarray(oa[4]).any()
+        for u, v in zip(oa, ob):
+            np.testing.assert_allclose(u, v, rtol=0, atol=1e-6)
+        for x, y in zip(OP.answer(oa, rows), OP.eager_answer(NetEvaluator(net, 'cpu'), rows)):
+            np.testing.assert_allclose(x, y, atol=2e-5)
+        if len(f['mn_seg']):
+            g, _, _ = mixed_feeds(f, oa[5], rng, 0.6)
+            ga_, gb_ = sa.run(None, g), sb.run(None, g)
+            for u, v in zip(ga_, gb_):
+                np.testing.assert_allclose(u, v, rtol=0, atol=1e-6)
+            for u, v in zip(ga_[:4], oa[:4]):
+                np.testing.assert_allclose(u, v, atol=2e-6)
+
+    # refused batches: `refused` the same, row by row
+    rows = batches[2]
+    f = OP.feeds(rows, v2=sizes)
+    B = rows.B
+
+    def same_refused(g):
+        ra, rb = np.asarray(sa.run(None, g)[4]), np.asarray(sb.run(None, g)[4])
+        assert ra.any() and np.array_equal(ra, rb), (ra, rb)
+    t = rows.tail
+    # the memory tokens in the tail (as a feeder that does not split them would send them) and no memory input
+    whole = OP.varlen_feeds(rows, None)
+    assert len(whole['t_seg']) == t.NT > 0
+    same_refused(dict(f, **{k: whole[k] for k in ('t_off', 't_seg', 't_slot_hi', 't_slot_lo', 't_val')}))
+    # a tail token of another segment (the items: a head segment; one past the segments) on rows 3 and 5
+    for sg in (0, 7):
+        g = dict(f)
+        g['t_off'] = (np.arange(B + 1) > 3).astype(np.int64) + (np.arange(B + 1) > 5)
+        g['t_seg'] = np.array([sg, 1], np.int32)
+        g['t_slot_hi'] = np.zeros(2, np.int32)
+        g['t_slot_lo'] = np.array([9, 70], np.int32)
+        g['t_val'] = rng.normal(size=MEM_ONLY_WIDTHS[min(sg, 2)] + MEM_ONLY_WIDTHS[1]).astype(np.float32)
+        same_refused(g)
+        same_refused(dict(g, t_val=g['t_val'][:-1]))            # (floats that do not fit the widths)
+    # floats without a token
+    same_refused(dict(f, t_val=np.ones(3, np.float32)))
+    # overrides (no option pointers: every one refused) and a bad memory reference
+    g = dict(f, ov_off=np.minimum(np.arange(B + 1), 4).astype(np.int64), ov_opt=np.zeros(4, np.int32),
+             ov_seg=np.full(4, -1, np.int32), ov_col=np.zeros(4, np.int32), ov_slot_hi=np.zeros(4, np.int32),
+             ov_slot_lo=np.zeros(4, np.int32))
+    same_refused(g)
+    g = dict(f, m_ref=f['m_ref'].copy())
+    g['m_ref'][0] = -1
+    same_refused(g)

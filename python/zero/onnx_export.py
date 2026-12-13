@@ -128,7 +128,10 @@ duplicate, after its trunk tail tokens) are the feeder's: it feeds a reference o
 zero_worker). Fixed shapes (`ZeroOnnx2FastFixed`, `ZeroOnnx2Static`): one capacity more, `mem_cap` [M] (a row's
 references at most; M + 1 memory places a row, place 0 the null slot); NN, NC and NM are their inputs' lengths (a
 feeder pads them: unreferenced valid tokens, unreferenced cached rows, references in padding rows). Nothing of the memory
-reaches T, the trunk's tail or any per-token layer.
+reaches T, the trunk's tail or any per-token layer. A memory network whose every tail segment is a memory segment and
+without option pointers (MTG Zero's EoE layout 7) accepts no tail token at all: its default and fast graphs leave the
+trunk's tail out (`ZeroOnnx2.mem_only`; the same interface and answers, `refused` included: per row its tail tokens and
+overrides, all refused). The memory is put in its read's form once a call (`_mem_prep`), not once a block.
 """
 import copy
 import hashlib
@@ -996,6 +999,7 @@ class ZeroOnnx2(ZeroOnnx):
         # memory segments (docs/az.md 88; the module docstring's "Memory networks"): their tokens come apart from the
         # tail - the ones to embed (`mn_*`), the cached keys / values (`mc_kv`), each row's references (`m_off`, `m_ref`)
         self.mem_on = bool(getattr(net, 'mem', None))
+        self.mem_only = False
         if self.mem_on:
             ism = torch.zeros(S, dtype=torch.bool)
             ism[net.mem] = True
@@ -1006,6 +1010,25 @@ class ZeroOnnx2(ZeroOnnx):
             self.trunk_tails = [j for j in net.tails if j not in net.mem]
             self.trunk_groups = [(q, j) for q, j in enumerate(net.tails) if j not in net.mem]
             self.mem_groups = [(q, j) for q, j in enumerate(net.tails) if j in net.mem]
+        # a memory network whose every tail segment is a memory segment, without option pointers (MTG Zero's EoE layout
+        # 7, docs/az.md 88): the trunk accepts no tail token - each one a memory segment's (refused: they come through
+        # the memory inputs) or no tail segment's -, so a batch with one is refused and the trunk of any other has none.
+        # Its default and fast graphs leave the trunk's tail out (`_tail_refused`: per row its tail tokens, all refused,
+        # and the floats' check): no tail embedding, checks, packed tail tokens or override match - the same interface
+        # and answers (`refused` too), ~110-170 nodes fewer on EoE (`PRUNE_TAIL` False: the full graph, for the tests)
+        self.mem_only = self.PRUNE_TAIL and self.mem_on and not self.trunk_tails and not net.option_pointers
+
+    PRUNE_TAIL = True
+
+    def _tail_refused(self, t_off, t_seg, t_val):
+        """`mem_only`'s tail (docs/az.md 88): per row its tail tokens - every one refused (`_tails`' tbad: a memory
+        segment's or no tail segment's) - plus 1 when the floats do not fit the tokens' widths (`_tails`' lbad): the
+        trunk's tail part of `refused`, as `_row_sum(tbad, t_off) + lbad`."""
+        segc = _iclamp(t_seg.long(), 0, len(self.net.segs) - 1)
+        tw = self.v_width.index_select(0, segc)
+        # (the sum with a 0 appended: ONNX Runtime 1.31.1 reduces an empty axis to a wrong shape - measured)
+        lbad = (torch.cat([tw, tw.new_zeros(1)]).sum() != t_val.shape[0]).long()
+        return (t_off[1:] - t_off[:-1]) + lbad
 
     # ---- memory segments (docs/az.md 88; the module docstring's "Memory networks")
     def _mem_new(self, mn_seg, mn_slot_hi, mn_slot_lo, mn_val):
@@ -1043,8 +1066,8 @@ class ZeroOnnx2(ZeroOnnx):
     def _mem_rows(self, kv, bad, mc_kv, m_off, m_ref, B, M1):
         """The rows' memory as the blocks read it: each row's references (`m_off`, `m_ref`: into concat(mc_kv, kv's new
         tokens)) put at places 1.. of its M1 (place 0 the null slot: key and value 0, always attended) by one gather -> (K,
-        V [B, heads, M1, dm / heads], bias [B, 1, 1, M1] (0 or -inf), per row its references refused - outside [0, NC +
-        NN), to a refused token, past M1 - 1)."""
+        V [B, M1, dm], bias [B, 1, 1, M1] (0 or -inf), per row its references refused - outside [0, NC + NN), to a refused
+        token, past M1 - 1). The blocks read them through `_mem_prep`'s forms."""
         net = self.net
         dev = kv.device
         dm, hm = net.mem_dim, net.mem_heads
@@ -1062,10 +1085,10 @@ class ZeroOnnx2(ZeroOnnx):
             0, _iclamp(rc - NC, 0, NN).reshape(-1)).view(B, M1)
         refbad = has & (~okr | ((rc >= NC) & badn))
         idx = torch.where(has & okr, rc, torch.full_like(rc, NC + NN + 1))
-        KV = src.index_select(0, idx.reshape(-1)).view(B, M1, 2, hm, dm // hm).permute(2, 0, 3, 1, 4)
+        KV = src.index_select(0, idx.reshape(-1)).view(B, M1, 2, dm)
         keep = has | (j == 0)
         bias = torch.where(keep, 0.0, float('-inf'))[:, None, None, :].to(kv.dtype)
-        return KV[0], KV[1], bias, (cnt > M1 - 1).long() + refbad.long().sum(1)
+        return KV[:, :, 0], KV[:, :, 1], bias, (cnt > M1 - 1).long() + refbad.long().sum(1)
 
     def _memory(self, B, mem_in, M1=None):
         """A memory network's memory inputs (`MEM_KV_INPUTS`) -> (K, V, bias, per row the references refused, `mn_kv`
@@ -1079,18 +1102,28 @@ class ZeroOnnx2(ZeroOnnx):
         K, V, bias, over = self._mem_rows(kv, bad, mc_kv, m_off, m_ref, B, M1)
         return K, V, bias, over, kv[:mn_seg.shape[0]]
 
-    def _mem_read(self, xb, hp, mem, B, T, gather=None, back=None):
-        """`XBlock`: the tokens' (pre-norm) queries over their row's memory (`mem`: `_mem_kv`'s K, V, bias), the heads'
-        outputs mapped back and added. `hp` the packed tokens [N, d] with `gather` (a callable: [N, dm] -> [B T, dm])
-        and `back` ([N]: each token's place in the padded rows), or the padded rows [B T, d] themselves (both None)."""
+    def _mem_prep(self, mem, B, T):
+        """The memory (`_memory`'s K, V [B, M1, dm], bias) in the form every block's read takes it, built once a call
+        (docs/az.md 88): (K^T [B, heads, dm / heads, M1], V [B, heads, M1, dm / heads], bias [B, 1, 1, M1]) - no
+        per-block transpose of the keys. (One fused attention node a block - ONNX Runtime's MultiHeadAttention over the
+        M1 keys - measured slower on the CPU than this form, docs/az.md 88.)"""
         K, V, bias = mem[:3]
+        hm = self.net.mem_heads
+        M1, dm = K.shape[1], K.shape[2]
+        return (K.view(B, M1, hm, dm // hm).permute(0, 2, 3, 1), V.view(B, M1, hm, dm // hm).transpose(1, 2), bias)
+
+    def _mem_read(self, xb, hp, prep, B, T, gather=None, back=None):
+        """`XBlock`: the tokens' (pre-norm) queries over their row's memory (`prep`: `_mem_prep`'s), the heads' outputs
+        mapped back and added. `hp` the packed tokens [N, d] with `gather` (a callable: [N, dm] -> [B T, dm]) and `back`
+        ([N]: each token's place in the padded rows), or the padded rows [B T, d] themselves (both None)."""
+        Kt, V, bias = prep
         hm = self.net.mem_heads
         dh = self.net.mem_dim // hm
         q = xb.q(xb.ln(hp))
         if gather is not None:
             q = gather(q)
         q = q.view(B, T, hm, dh).transpose(1, 2)
-        s = torch.matmul(q, K.transpose(-2, -1)) * (dh ** -0.5) + bias
+        s = torch.matmul(q, Kt) * (dh ** -0.5) + bias
         a = torch.matmul(torch.softmax(s, -1), V).transpose(1, 2).reshape(B * T, hm * dh)
         if back is not None:
             a = a.index_select(0, back)
@@ -1353,7 +1386,12 @@ class ZeroOnnx2(ZeroOnnx):
         dev = h.device
         A1 = net.actions + 1
         NT = t_seg.shape[0]
-        seg, segc, shi, slo, trow, tbad, lbad, te = self._tails(h, t_off, t_seg, t_slot_hi, t_slot_lo, t_val)
+        # (docs/az.md 88: `mem_only` - the trunk's tail left out, every tail token refused)
+        tl = not self.mem_only
+        if tl:
+            seg, segc, shi, slo, trow, tbad, lbad, te = self._tails(h, t_off, t_seg, t_slot_hi, t_slot_lo, t_val)
+        else:
+            tref = self._tail_refused(t_off, t_seg, t_val)
         # (docs/az.md 88: a memory network's memory - its keys / values per row - from its own inputs)
         mem = self._memory(B, mem_in) if self.mem_on else None
         # ---- the packed list: the N present head tokens (row-major, layout order), then the NT tail tokens
@@ -1364,22 +1402,27 @@ class ZeroOnnx2(ZeroOnnx):
         row_h = sel // NTOK
         slot_h = sel - row_h * NTOK
         n_h = pres.sum(1)
-        n_t = t_off[1:] - t_off[:-1]
-        n = n_h + n_t
+        n = n_h + (t_off[1:] - t_off[:-1]) if tl else n_h
         T = _iclamp(n.max(), 2).item()                           # (a data-dependent shape: dynamic in the graph)
         torch._check(T >= 2)
-        torch._check(T <= NTOK + NT)
+        torch._check(T <= NTOK + (NT if tl else 0))
         start_h = n_h.cumsum(0) - n_h
         ar = torch.arange(T, device=dev)[None, :]
         is_h = ar < n_h[:, None]
         valid = ar < n[:, None]
-        gidx = torch.where(is_h, start_h[:, None] + ar,
-                           torch.where(valid, N + t_off[:-1][:, None] + (ar - n_h[:, None]), torch.full_like(ar, N + NT)))
-        back = torch.cat([row_h * T + (torch.arange(N, device=dev) - start_h.index_select(0, row_h)),
-                          trow * T + n_h.index_select(0, trow) + (torch.arange(NT, device=dev) - t_off.index_select(0, trow))])
-        rows = torch.cat([row_h, trow])
-        hp = torch.cat([h.reshape(B * NTOK, D).index_select(0, sel), te])
-        if net.gated:
+        if tl:
+            gidx = torch.where(is_h, start_h[:, None] + ar,
+                               torch.where(valid, N + t_off[:-1][:, None] + (ar - n_h[:, None]), torch.full_like(ar, N + NT)))
+            back = torch.cat([row_h * T + (torch.arange(N, device=dev) - start_h.index_select(0, row_h)),
+                              trow * T + n_h.index_select(0, trow) + (torch.arange(NT, device=dev) - t_off.index_select(0, trow))])
+            rows = torch.cat([row_h, trow])
+            hp = torch.cat([h.reshape(B * NTOK, D).index_select(0, sel), te])
+        else:
+            gidx = torch.where(is_h, start_h[:, None] + ar, torch.full_like(ar, N))
+            back = row_h * T + (torch.arange(N, device=dev) - start_h.index_select(0, row_h))
+            rows = row_h
+            hp = h.reshape(B * NTOK, D).index_select(0, sel)
+        if net.gated and tl:
             # (a token's weight: 1, a gated segment's g, 0 padding - the attention's float mask log w, the pooling)
             gi = self.v_gi.index_select(0, segc)
             wt = torch.where(gi >= 0, self.v_g.index_select(0, _iclamp(gi, 0)), torch.ones((), dtype=torch.float32))
@@ -1393,6 +1436,11 @@ class ZeroOnnx2(ZeroOnnx):
         if self.attention:
             bias4 = bias.expand(B, 1, T, T)                       # (once for every block: the fused operators' mask)
         xbs = list(net.xblocks) if mem is not None else [None] * len(net.blocks)
+        if mem is not None:
+            # (docs/az.md 88: the memory in its read's form, once; a padding place's query reads token 0 - its read is
+            # never mapped back: no zero row a block)
+            prep = self._mem_prep(mem, B, T)
+            gq = torch.where(valid.reshape(-1), gidx.reshape(-1), 0)
         for blk, xb in zip(net.blocks, xbs):
             qkv = blk.qkv(blk.ln1(hp))
             qkv = torch.cat([qkv, qkv.new_zeros(1, 3 * D)]).index_select(0, gidx.reshape(-1))
@@ -1408,12 +1456,11 @@ class ZeroOnnx2(ZeroOnnx):
             hp = hp + blk.ff2(F.gelu(blk.ff1(blk.ln2(hp))))
             if xb is not None:
                 # (docs/az.md 88: the block's read of the memory, its queries in the padded rows as the attention's)
-                hp = self._mem_read(xb, hp, mem, B, T, lambda q: torch.cat([q, q.new_zeros(1, q.shape[1])]).index_select(
-                    0, gidx.reshape(-1)), back)
+                hp = self._mem_read(xb, hp, prep, B, T, lambda q: q.index_select(0, gq), back)
         hp = net.ln(hp)
         # the pooling through the padded rows (no scatter-add: ONNX Runtime's CPU ScatterND add races, docs/az.md 41)
         pad = torch.cat([hp, hp.new_zeros(1, D)]).index_select(0, gidx.reshape(-1)).view(B, T, D)
-        if net.gated:
+        if net.gated and tl:
             zm = (pad * wpad[..., None]).sum(1) / wpad.sum(1, keepdim=True)
         else:
             zm = pad.sum(1) / n[:, None].to(hp.dtype)
@@ -1432,9 +1479,13 @@ class ZeroOnnx2(ZeroOnnx):
         lg = P[:N].gather(1, _iclamp(cols, 0))
         cposh = flat.long().cumsum(0) - 1                         # a present head position's packed index
         pol = _policy_full(gen, acts, lg, flat, cposh, NTOK, net).reshape(-1)
-        pol, oref = self._overrides(pol, gen, P, flat, cposh, N, NTOK, trow, seg, shi, slo, opt_off, opt_action, ov_off,
-                                    ov_opt, ov_seg, ov_col, ov_slot_hi, ov_slot_lo)
-        refused = _row_sum(tbad, t_off) + oref + lbad
+        if tl:
+            pol, oref = self._overrides(pol, gen, P, flat, cposh, N, NTOK, trow, seg, shi, slo, opt_off, opt_action, ov_off,
+                                        ov_opt, ov_seg, ov_col, ov_slot_hi, ov_slot_lo)
+            refused = _row_sum(tbad, t_off) + oref + lbad
+        else:
+            # (no option pointers: every override refused, `_overrides`' own answer)
+            refused = tref + (ov_off[1:] - ov_off[:-1])
         if mem is not None:
             return z, pol.view(B, A1), refused + mem[3], mem[4]
         return z, pol.view(B, A1), refused
@@ -1878,8 +1929,13 @@ class ZeroOnnx2Fast(ZeroOnnx2):
             rraw, ent = self._read(rd)
         g = self._global(x_ptr, x_idx, x_val, row, ent)
         ts, bs, js, ids_s = self._slots(floats, nz, psc)
-        seg, segc, shi, slo, trow, tbad, lbad, te = self._tails(g, t_off, t_seg, t_slot_hi, t_slot_lo, t_val)
-        NT = t_seg.shape[0]
+        # (docs/az.md 88: `mem_only` - the trunk's tail left out, every tail token refused)
+        tl = not self.mem_only
+        if tl:
+            seg, segc, shi, slo, trow, tbad, lbad, te = self._tails(g, t_off, t_seg, t_slot_hi, t_slot_lo, t_val)
+        else:
+            tref = self._tail_refused(t_off, t_seg, t_val)
+        NT = t_seg.shape[0] if tl else 0
         # (docs/az.md 88: a memory network's memory from its own inputs - `ZeroOnnx2._trunk2`'s. Nothing of it reaches T or
         # the tail: the known gap of the in-graph split - ONNX Runtime 1.24.4's CUDA and DirectML providers failed this
         # graph with a buffer shape mismatch in the first Gathers of the non-zeros whenever T depended on the memory flags
@@ -1891,12 +1947,12 @@ class ZeroOnnx2Fast(ZeroOnnx2):
         j_h = torch.cat([torch.zeros_like(ar_b), js])
         N = row_h.shape[0]
         torch._check(N >= 2)
-        hp = torch.cat([g + net.pos[0], ts, te])
+        hp = torch.cat([g + net.pos[0], ts, te] if tl else [g + net.pos[0], ts])
         # each token's place in its padded row: a head token's its rank among the row's present positions (layout
         # order), a tail token's after the row's head tokens; the padded rows' tokens by one scatter of unique places
         rk = pres.long().cumsum(1) - 1                             # [B, n_tok] (>= 0: the global token is present)
         n_h = pres.sum(1)
-        n = n_h + (t_off[1:] - t_off[:-1])
+        n = n_h + (t_off[1:] - t_off[:-1]) if tl else n_h
         nmax = _iclamp(n.max(), 2)
         # `t_align` (optional, default 1: as before; docs/az.md 66): the padded rows' token axis rounded up to a multiple
         # of it, at most `pad` past the longest row - more padding keys, masked: the same answers up to float32 rounding
@@ -1908,14 +1964,16 @@ class ZeroOnnx2Fast(ZeroOnnx2):
         T = nmax.item()                                          # (a data-dependent shape: dynamic in the graph)
         torch._check(T >= 2)
         torch._check(T <= NTOK + NT + pad)
-        back = torch.cat([row_h * T + rk.reshape(-1).index_select(0, row_h * NTOK + j_h),
-                          trow * T + n_h.index_select(0, trow) + (torch.arange(NT, device=dev) - t_off.index_select(0, trow))])
+        back = row_h * T + rk.reshape(-1).index_select(0, row_h * NTOK + j_h)
+        if tl:
+            back = torch.cat([back, trow * T + n_h.index_select(0, trow)
+                              + (torch.arange(NT, device=dev) - t_off.index_select(0, trow))])
         M = N + NT
-        rows = torch.cat([row_h, trow])
+        rows = torch.cat([row_h, trow]) if tl else row_h
         gidx = torch.full((B * T,), M, dtype=torch.long, device=dev).scatter(0, back, torch.arange(M, device=dev))
         valid = (gidx < M).view(B, T)
         gq = torch.where(valid.reshape(-1), gidx, 0)              # (a padding key reads token 0: masked)
-        if net.gated:
+        if net.gated and tl:
             # (a token's weight: 1, a gated segment's g, 0 padding - the attention's float mask log w, the pooling)
             gi = self.v_gi.index_select(0, segc)
             wt = torch.where(gi >= 0, self.v_g.index_select(0, _iclamp(gi, 0)), torch.ones((), dtype=torch.float32))
@@ -1929,6 +1987,7 @@ class ZeroOnnx2Fast(ZeroOnnx2):
         if self.attention:
             bias4 = bias.expand(B, 1, T, T)
         xbs = list(net.xblocks) if mem is not None else [None] * len(net.blocks)
+        prep = self._mem_prep(mem, B, T) if mem is not None else None   # (docs/az.md 88: once for every block)
         for blk, xb in zip(net.blocks, xbs):
             qkv = blk.qkv(blk.ln1(hp)).index_select(0, gq)
             if self.attention:
@@ -1944,10 +2003,10 @@ class ZeroOnnx2Fast(ZeroOnnx2):
             hp = hp + blk.out(a.index_select(0, back))
             hp = hp + blk.ff2(F.gelu(blk.ff1(blk.ln2(hp))))
             if xb is not None:
-                hp = self._mem_read(xb, hp, mem, B, T, lambda q: q.index_select(0, gq), back)   # (docs/az.md 88)
+                hp = self._mem_read(xb, hp, prep, B, T, lambda q: q.index_select(0, gq), back)   # (docs/az.md 88)
         hp = net.ln(hp)
         pad = torch.cat([hp, hp.new_zeros(1, D)]).index_select(0, gidx).view(B, T, D)
-        if net.gated:
+        if net.gated and tl:
             zm = (pad * wpad[..., None]).sum(1) / wpad.sum(1, keepdim=True)
         else:
             zm = pad.sum(1) / n[:, None].to(hp.dtype)
@@ -1979,9 +2038,13 @@ class ZeroOnnx2Fast(ZeroOnnx2):
                 acts = torch.where(net.tok_isid.index_select(0, j_h), ia[:, None], acts)
             acts = torch.where(cols >= 0, acts, net.actions)
             pol = _policy_full(gen, acts, lg, flat, cposh.reshape(-1), NTOK, net).reshape(-1)
-        pol, oref = self._overrides(pol, gen, P, flat, cposh.reshape(-1), N, NTOK, trow, seg, shi, slo, opt_off,
-                                    opt_action, ov_off, ov_opt, ov_seg, ov_col, ov_slot_hi, ov_slot_lo, slice_back=True)
-        refused = _row_sum(tbad, t_off) + oref + lbad
+        if tl:
+            pol, oref = self._overrides(pol, gen, P, flat, cposh.reshape(-1), N, NTOK, trow, seg, shi, slo, opt_off,
+                                        opt_action, ov_off, ov_opt, ov_seg, ov_col, ov_slot_hi, ov_slot_lo, slice_back=True)
+            refused = _row_sum(tbad, t_off) + oref + lbad
+        else:
+            # (no option pointers: every override refused, `_overrides`' own answer)
+            refused = tref + (ov_off[1:] - ov_off[:-1])
         if mem is not None:
             refused = refused + mem[3]                            # (a row's references refused)
         r = net._heads(z, pol.view(B, A1), n_players, aux, None, rraw)
@@ -2201,6 +2264,7 @@ class ZeroOnnx2FastFixed(ZeroOnnx2Fast):
         if self.attention:
             bias4 = bias.expand(B, 1, T, T)
         xbs = list(net.xblocks) if mem is not None else [None] * len(net.blocks)
+        prep = self._mem_prep(mem, B, T) if mem is not None else None   # (docs/az.md 88: once for every block)
         for blk, xb in zip(net.blocks, xbs):
             qkv = blk.qkv(blk.ln1(hp)).index_select(0, gq)
             if self.attention:
@@ -2213,7 +2277,7 @@ class ZeroOnnx2FastFixed(ZeroOnnx2Fast):
             hp = hp + blk.out(a.index_select(0, backr))
             hp = hp + blk.ff2(F.gelu(blk.ff1(blk.ln2(hp))))
             if xb is not None:
-                hp = self._mem_read(xb, hp, mem, B, T, lambda q: q.index_select(0, gq), backr)   # (docs/az.md 88)
+                hp = self._mem_read(xb, hp, prep, B, T, lambda q: q.index_select(0, gq), backr)   # (docs/az.md 88)
         hp = net.ln(hp)
         padded = torch.cat([hp, hp.new_zeros(1, D)]).index_select(0, gidx).view(B, T, D)
         if net.gated:
@@ -2330,6 +2394,7 @@ class ZeroOnnx2Static(ZeroOnnx2):
         if self.attention:
             bias4 = bias.expand(B, 1, T, T)
         xbs = list(net.xblocks) if mem is not None else [None] * len(net.blocks)
+        prep = self._mem_prep(mem, B, T) if mem is not None else None   # (docs/az.md 88: once for every block)
         for blk, xb in zip(net.blocks, xbs):
             qkv = blk.qkv(blk.ln1(hp))
             if self.attention:
@@ -2342,7 +2407,7 @@ class ZeroOnnx2Static(ZeroOnnx2):
             hp = hp + blk.out(a)
             hp = hp + blk.ff2(F.gelu(blk.ff1(blk.ln2(hp))))
             if xb is not None:
-                hp = self._mem_read(xb, hp, mem, B, T)            # (docs/az.md 88)
+                hp = self._mem_read(xb, hp, prep, B, T)           # (docs/az.md 88)
         hp = net.ln(hp)
         pad = hp.view(B, T, D)
         # (the pooling: a padding place weighs 0 - where the default graph's padding rows are zeros)

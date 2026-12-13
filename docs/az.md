@@ -10843,42 +10843,53 @@ entry as an input but makes it cheap: its tokens are embedded once and read, not
 
 ### 88.2 The ONNX graphs (zero-onnx/2, 46)
 
-The inputs are unchanged: the worker sends memory tokens in the tail CSR like any tail token. In the graph:
+A memory network's graphs (metadata `memory` version 2: {"segments", "dim", "heads", "version", "width" WM, "kv" 2dm})
+take the memory apart from the tail: `t_*` holds the trunk's tail tokens only (a memory-segment token there is refused
+on its row). More inputs, after the others: `mn_seg`, `mn_slot_hi`, `mn_slot_lo` i32 [NN] and `mn_val` f32 [NN, WM]
+(the tokens to embed this call, each token's floats first, zeros after; the graph masks past a token's width), `mc_kv`
+f32 [NC, 2dm] (cached keys / values: rows of an earlier call's `mn_kv`), `m_off` i64 [B + 1] and `m_ref` i64 [NM] (each
+row's references into concat(`mc_kv`, the new tokens), at memory places 1.. of the row, place 0 the null slot). One
+more output: `mn_kv` f32 [NN, 2dm], the new tokens' `mem_kv(mem_ln(embedding))` (the worker caches them: 88.6). NN, NC
+and NM may be 0. Refused on the row only: a reference outside [0, NC + NN), a reference to a refused new token (not a
+memory segment's, or a bad slot), more references than M (M1 - 1 from the data in the default / fast graphs, `mem_cap`
+in the fixed / static graphs), and a -1 reference (the feeder's mark for a row whose memory tokens are out of order).
+Nothing of the memory reaches the trunk's tokens or T (structural test
+`test_nothing_of_the_memory_reaches_the_first_attention`). A version-1 memory graph (the first cut: memory tokens in
+the tail CSR, split in the graph) is refused by the worker and the parity feeder: re-export it.
 
-* `ZeroOnnx2`, `ZeroOnnx2Fast`: the memory tokens leave the trunk's tail by one scatter of unique places (trunk tokens
-  first, then the memory's; the trunk's offsets by a cumsum; no NonZero, whose count as a size broke ORT 1.24.4's CUDA
-  allocation planner);
-  each row's memory tokens are scattered to places 1.. of a [B, 1 + M] memory (M from the data); the read after each
-  block is MatMul / Softmax (the fused attention options fuse only the self-attention).
-* The default graph (`ZeroOnnx2`) embeds each memory segment's tokens with its own input map over its own width
-  (`_tail_embed_own`: one NonZero a segment, the results scattered back in tail order) instead of every tail segment's
-  map on every token, and every memory graph pads `t_val` with Wt zeros and clamps each token's offset once, not every
-  index: on EoE rows (~280 memory tokens a row, ORT CPU, 4 threads) a batch of 32 went 111 -> 52 ms, a batch of 1
-  6.2 -> 5.1 ms, answers identical (max |diff| 0.0). The fast graph keeps the full product (it avoids NonZero).
-* `ZeroOnnx2FastFixed`, `ZeroOnnx2Static` (fixed shapes; memory networks only): T counts the head and the trunk's tail
-  tokens, not the memory's. An input more, `mem_cap` [M] (dim `MEM`: a row's memory tokens at most, >= 1, rounded up to
-  `t_align`; M + 1 memory places a row, place 0 the null slot; a row with more is refused, that row only), and for the
-  fixed graph `tk_cap` [NK] (dim `NK`: the batch's trunk tail tokens at most, compacted by one scatter, no NonZero; more
-  refuses the batch). The metadata's `inputs` lists them. So neither the per-token layers nor the attention run on
-  memory. The worker: `StaticTokens::t_for` leaves memory out of T, `mem_caps()`; `check_graph` requires the inputs
-  when the metadata has `memory`; the CUDA-graph buckets (`cudagraph.rs` `Caps`) carry `mem` (in 32s, `MEM_SLACK` 64)
-  and `nk`, `Tails` pads with memory segments, `fit_memory` sizes a bucket; memory and other buckets never mix.
-* **GPU** (CUDA pack, ORT 1.24.4, `zw_probe`'s self-test against torch, a toy memory network with large slots): the
-  default graph, the fixed graph with CUDA graphs (fp32 5e-7, fp16 2e-3) and the static graph (fp32, fp16) pass. **A
-  gap:** the fast graph (`fast`, `fast-matmul`, fp16 too) of a memory network fails on CUDA and on DirectML (a buffer
-  shape mismatch in the first non-zero Gathers whenever T depends on the memory flags; bisected: also with no
-  compaction, no read, a fixed M); the CPU runs it. So a memory network's CUDA variant is `fixed` / `fixed-fp16`, and
-  the DirectML `matmul` variants cannot serve one yet.
+* The default graph (`ZeroOnnx2`) embeds each memory segment's new tokens with its own input map over its own width
+  (`_tail_embed_own`); the fast graph keeps the one product (no NonZero). The memory is put into its read form once a
+  call (`_mem_prep`: K, V [B, M1, dm]); the read after each block is MatMul / Softmax (the fused attention options fuse
+  only the self-attention; a fused MultiHeadAttention read was bit-identical but ~1 ms a call slower on the CPU).
+* **A memory-only tail** (`ZeroOnnx2.mem_only`: every tail segment a memory segment and no option pointers, e.g.
+  mtg-zero's EoE layout 7): the trunk takes no tail token, so the default and fast graphs leave the trunk's tail out
+  (no tail embedding, checks, packed tail tokens, gated tail weights or override match); `_tail_refused` keeps
+  `refused`'s counts (each row's tail tokens, the floats check, its overrides). Interface and answers unchanged
+  (bit-identical on real EoE batches); EoE: default 1,740 -> 1,627 nodes, fast 1,551 -> 1,437. `PRUNE_TAIL` (class
+  switch, default on) exists for the test `test_memory_only_tail_pruned_graph`.
+* `ZeroOnnx2FastFixed`, `ZeroOnnx2Static` (fixed shapes): T counts the head and the trunk's tail tokens; an input more,
+  `mem_cap` [MEM] (a row's references at most, >= 1, rounded up to `t_align`). NN / NC / NM are plain input lengths the
+  feeder pads (padding new tokens: the first memory segment's slot 0 with zero floats; padding cached rows: zeros;
+  padding references in padding rows). The worker: `check_graph` requires the memory inputs when the metadata has
+  `memory`; the CUDA-graph buckets (`cudagraph.rs` `Caps`) carry `mem` and NN / NC / NM (in 64s); memory and other
+  buckets never mix.
+* **GPU.** With the first interface (CUDA pack, ORT 1.24.4, `zw_probe`'s self-test against torch, a toy memory
+  network): the default graph, the fixed graph with CUDA graphs (fp32 5e-7, fp16 2e-3) and the static graph passed; the
+  fast graphs (`fast`, `fast-matmul`, fp16 too) failed on CUDA and DirectML (a buffer-shape mismatch whenever T
+  depended on the memory). Version 2 has no data path from the memory to T, which was that failure's condition, but no
+  GPU has run it yet: `tests/test_onnx_memory_gpu.py` (opt-in, `ZERO_TEST_GPU=cuda|dml`) runs every variant a farm
+  release may name (default, `fast`, `fast-matmul`, `fast-fixed`, `static`; fp32 and fp16) on the provider against
+  torch. Until it passes, a memory network's CUDA variant is `fixed` / `fixed-fp16` and DirectML serves none.
 * **float16, all fast / fixed graphs (a fix, not memory's):** `to_float16` turned psi's `hi * 65536` to float16, which
   overflows (and the converter clipped the constant to 10000): position embeddings of slot offsets >= 2^16 were inf or
   wrong in every fp16 fast / fixed graph. `_fp32_logs` keeps that log2 chain in float32. fp32 exports are byte-identical;
   fp16 fast / fixed exports change (deliberately) for every network.
-* `refused` refuses what torch refuses (an override naming a memory token). Metadata `memory` = {"segments", "dim",
-  "heads"} only for a network with memory; exports of other networks are byte-identical to before.
+* `refused` refuses what torch refuses (an override naming a memory token). Exports of networks without memory are
+  byte-identical to before (default, fast, matmul, fixed, static, mha; toy and gated networks).
 * Tests: tests/test_onnx_memory.py (every variant against torch on a toy layout with a memory and a prefix memory
-  segment, random read maps; rows with and without memory; an override on a memory token refused; the fixed / static
-  capacities; fp16 keeping psi's offsets in float32). Non-memory fp32 exports byte-identical to before (default, fast,
-  matmul, fixed, static; toy and gated networks).
+  segment, random read maps; rows with and without memory; cached / new mixes, NN = 0, NC = 0; bad inputs refused on
+  their row; the fixed / static capacities; fp16 keeping psi's offsets in float32; the memory-only pruned graph against
+  the full one, `refused` row by row).
 
 ### 88.3 Prefix segments: each seat's history stored once a game
 
@@ -10886,23 +10897,37 @@ A prefix segment's tokens in a seat's rows only grow at their ends (the game wri
 The game declares them (`SearchGame::PREFIX_SEGS`, default empty; checked at compile time to be its last segments,
 ascending; `GameInfo.prefix_segs`).
 
-* **The driver** (`tail::PrefixDedup`, one per slot, one append-only store per seat): as a row is recorded
-  (`record_over`, and in `record.rs`'s replay), its prefix tokens are compared with the seat's store; when they extend
-  it, the row keeps (store, how many tokens of each prefix segment) and the store grows by the new tokens; when they do
-  not (an earlier token changed: mtg-zero's simultaneous hidden moves sort again), a new store starts. So a game's RAM
-  holds each prefix token about once.
+* **The driver** (`tail::PrefixDedup`, one per slot; one store per seat and game, with one append-only list per prefix
+  segment, `StoreSeg`; cleared at a new game, episode or branch): as a row is recorded (`record_over`, and in
+  `record.rs`'s replay), each prefix segment's tokens are matched token by token against the seat's list: the token
+  right after the current run (exact bits: the run grows), else the list's token of the same key (`token_key`: the slot
+  and the non-zero (column, bits); the latest index, confirmed by an exact compare: a new run), else appended (a run
+  ending at the list's end just grows). A row keeps `PrefixRef { store, nrun: [K], runs: [(start, len)] }`; `full()`
+  rebuilds it bit for bit. A history that only grows is one run a row; a mutable segment (mtg-zero's links: a "now"
+  token every row, an object's token when it changes) costs a few runs and its new tokens only. Measured on EoE: a
+  seat's links equal its previous row's 6% of the time as a whole, 84% token by token; the two seats share no token
+  (the encoding is viewer-relative), so stores stay one per seat.
 * **Samples** (driver, remote, shards): `t_*` hold each row's own tokens (non-prefix); `p_segs` u16 [K] (shards: the
-  meta), `p_store` i32 [N] (-1 none), `p_len` u32 [N * K], `ps_off` i64 [S * K + 1], `ps_slot` u32, `ps_nz` i64
-  [NS + 1], `ps_col` u16, `ps_val` (f32 in samples, f16 in shards; a value is kept when its bits are nonzero, after the
-  f16 cast in shards). Row r's tail = its own tokens, then for each k the first `p_len[r, k]` tokens of its store's
-  segment-k list, densified: bit for bit the row the game wrote (tested in crates/search driver/tests/prefix.rs, the
-  worker's job_tail.rs, tests/test_prefix_rows.py). Stores are numbered by first use; `protocol.concat_samples`
-  re-indexes them.
-* **Shards**: a game with prefix segments writes `x_version` 3; others write v2 byte for byte as before. In v3 the
-  rows' own tokens are sparse as well (`t_nnz` u16 [NT] each token's count of kept floats, `t_col` u16, `t_val` f16:
-  the floats whose f16 bits are not 0) and the stores' counts are `ps_nnz` u16 [NS]; the members, in order: `t_ptr`,
-  `t_seg`, `t_slot`, `t_nnz`, `t_col`, `t_val`, `ov_ptr`, `ov_opt`, `ov_tok`, `p_store`, `p_len`, `ps_off`, `ps_slot`,
-  `ps_nnz`, `ps_col`, `ps_val`. A reader from before refuses v3 (never drops the prefix tokens silently).
+  meta), `p_store` i32 [N] (-1 none), `pr_off` i64 [N * K + 1] (row r's runs of segment k: `pr_off[r*K+k] ..
+  pr_off[r*K+k+1]`), `pr_start` u32 / `pr_len` u32 [NR] (a run's first token in its store's list k, its length >= 1),
+  `ps_off` i64 [S * K + 1], `ps_slot` u32, `ps_nz` i64 [NS + 1], `ps_col` u16, `ps_val` f32 (a value is kept when its
+  bits are non-zero). Row r's tail = its own tokens, then for each k its runs' tokens of its store's list k, densified:
+  bit for bit the row the game wrote (tested in crates/search driver/tests/prefix.rs, the worker's job_tail.rs,
+  tests/test_prefix_rows.py). Canonical (`tail::prefix_arrays`, `rows.Prefix.take`, identical): stores by first row,
+  each list cut to the tokens the rows take (in list order), runs renumbered, runs the cut made adjacent merged;
+  `protocol.concat_samples` re-indexes.
+* **Shards**: a game with prefix segments writes `x_version` 3; others write v2 byte for byte as before. v3 members after
+  `aux`, in order: `t_ptr` i64 [N + 1], `t_seg` u16, `t_slot`, `t_n1`, `t_n2`, `t_col` u8, `t_val` f16, `ov_ptr`,
+  `ov_opt`, `ov_tok` (as v2), `p_store` (the narrowest of i8..i64), `pr_n` [N * K] (runs a row and segment),
+  `pr_start`, `pr_len` [NR], `ps_n` [S * K] (list lengths), `ps_dslot` [NS], `ps_n1`, `ps_n2`, `ps_col` u8, `ps_val`
+  f16. Unnamed widths are the narrowest of u8..u64 holding the shard's values (`rows.narrow_uint`, Rust `narrow_u`).
+  **Packed floats** (`rows.pack_floats` / `unpack_floats`, Rust `shard::PackedFloats`), for the rows' own tokens and
+  the stores': per token `n1` floats exactly 1.0 in f16 (stored with no value) and `n2` others; columns the ones, then
+  the others, each part ascending, as deltas (the part's first column, then each minus the one before; d written as
+  d // 255 bytes of 255 then d % 255); +0 after the f16 cast dropped, -0.0 kept. `ps_dslot`: within each list the first
+  slot, then each minus the one before, zigzag (d >= 0 -> 2d, else -2d - 1). The window unpacks them (columns ascending
+  again). A reader from before refuses v3 (never drops the prefix tokens silently). Rust and Python write v3 byte for
+  byte alike (mtg-zero's farm gates compare them).
 * **The window** keeps the stores (sparse); `Window.batch(tokens=...)` gives `mem` sparse (`nz_*`) for a layout whose
   prefix segments are memory ones, without building dense memory on the host; the trunk's tail and the overrides as
   before (overrides resolved against the trunk's tail).
@@ -10917,4 +10942,68 @@ nothing changes for any game but one that declares them (mtg-zero's `mtg` layout
 ### 88.5 Measured
 
 See mtg-zero ENGINE.md 286 (the targets table: self-play, shards, training, against the same network without history
-and the first history layout).
+and the first history layout; 286.5 the first cut, 286.14 with 88.6-88.8 and the stored links). In short (EoE, CPU,
+against the network without history): the farm worker's self-play x0.47 -> x0.64-0.69, shards x3.5 -> x1.47 (c0),
+training x0.45 -> x0.49.
+
+### 88.6 The worker's key / value cache (`zero_worker::memcache`)
+
+**Why.** A memory token's keys and values are a function of the token alone (segment, slot, floats: 88.1), and a
+search's leaves share nearly all their memory; embedding every memory token at every call (~270 a row on EoE) was most
+of a memory graph's extra time.
+
+**What.** Each session keeps a cache keyed by content: segment, slot and the (column, bits) of each non-zero float. A
+hit compares the whole content, so a hash collision never returns another token's row. A piece's tokens are looked up
+as they come: a hit's cached row goes to `mc_kv` (once per reference), misses are deduplicated within the piece and go
+to `mn_*` once, and the call's `mn_kv` is cached after it. Bounded by `ZERO_WORKER_MEM_CACHE_MB` (default 256; 0 turns
+it off: every token new, nothing merged), in two generations of half the budget each (a hit in the old generation is
+copied forward). Cleared before each self-test pass, after the self-test and on release. The CPU and CUDA-graph paths
+both use it (buckets carry NN / NC / NM, in 64s). The job's stats gain `mem_cache` {refs, distinct, hits, new,
+hit_rate, embedded_per_ref, evicted, mb, feed_ms}, only for jobs that see memory tokens.
+
+**Exact.** Every token goes through the same function: with the cache, answers are the uncached ones to float rounding
+(2e-6) and torch's within 2e-5 (`crates/worker/tests/memcache.rs`, ignored, cases from `tools/mem_kv_case.py`: run
+`python tools/mem_kv_case.py <dir>`, then `ZERO_WORKER_TEST_ORT=<dll> ZERO_WORKER_TEST_MEM_CASE=<dir> cargo test -p
+zero_worker --test memcache -- --ignored`; every graph variant; `tests/test_onnx_memory.py` for every graph with
+cached / new mixes, NN = 0 and NC = 0). No setting turns it on: it applies to memory (version-2) graphs only;
+non-memory graphs and worker paths are unchanged.
+
+**Measured** (EoE, 16 games, CPU, 4 threads, ABBA against the network without history; before the sparse tokens of
+88.8): 99.58% of distinct tokens hit, 0.0039 tokens embedded a reference, ~85 MB held, nothing evicted; self-play
+x0.47 -> x0.59 (default graph), x0.65 (fast graph). Peak RSS ~1.1 GB against ~0.36 GB.
+
+### 88.7 The torch evaluator's key / value cache (`zero.memkv.MemoryKVCache`)
+
+`NetEvaluator(memory_cache_mb=256)` (0 off; only for networks with memory segments) keeps the tokens'
+`mem_kv(mem_ln(embedding))` rows. The key is a 64-bit hash of the float bits, segment and slot; every hit is verified
+against the token's full stored content, and so are twins within one batch; tokens whose hashes collide are embedded
+separately and never cached: exact by construction. Each call splits the memory tokens from the trunk's tail; runs of
+a row's segment equal to that segment's last run are reused in place by slice compares; the rest are looked up, and
+the misses embedded in one batch a segment. The net takes `forward(..., mem={'kv': src, 'full': idx})`: `src` [S, 2dm]
+(row 0 the null slot's zeros), `idx` [B, M] (-1 padding). `_memory_rows` is the one gather `_memory_kv_static` also
+uses, so the per-token function and the read are the same code. The budget is in bytes; at the budget the cache is
+cleared at once; new weights clear it. With no padding in a chunk the read uses SDPA's unmasked kernel. Training's
+sparse memory (`data.Window.batch`) is embedded one segment at a time at its own width (`_memory_embed_sparse`), the
+same sums. Tests: tests/test_memkv.py. Measured (EoE, CPU): hit rate 99.7%; self-play x0.57 -> x0.60 of the network
+without history (0.0 difference on identical batches); training x0.40 -> x0.46. `TokenGraphRunner` (CUDA graphs) has
+no memory support: a memory network's torch evaluator runs eager.
+
+### 88.8 Sparse memory tokens in the driver's batches
+
+A game's `SearchGame::SPARSE_SEGS` (default its `PREFIX_SEGS`; its last segments, ascending, checked at compile time
+in `Driver::new`) are kept as their non-zero floats from the engine to the worker's feeds. `TailBuf::with_sparse`
+stores such a token as (column ascending, value; non-zero by its bits, -0.0 kept); `token_sparse(seg, slot, cols, vals)`
+pushes one (on a dense segment it scatters into a zeroed slice); a `token()` of a sparse segment writes a scratch slice
+compressed at the buffer's next call. Sealed, `val` holds the dense tokens' floats and `sparse_nz` / `sparse_col` /
+`sparse_val` the sparse ones' (each row's last tokens); `seg_info` is a table lookup; `seal` sorts dense and sparse
+tokens apart and moves nothing when they are in order. The driver's leaf, lookahead and merged-tree buffers are
+sparse; the evaluation-cache and merge keys mix the same inputs (`TailBuf::mix` = `tail_mix` of the dense row).
+`Batch`: `t_val` the dense tokens' floats only; `ts_row` [B + 1], `ts_off`, `ts_col`, `ts_val` the sparse tokens';
+`t_segs` / `t_sparse`; `sparse_tok`, `sparse_nz`, `dense_t_val`, `densify_tail`. The Python boundary
+(`Driver.next_batch`), recorded batches and dynapi rows densify (the Python batch format is unchanged); records,
+samples, shards and stores are as before (`record_row` uses a dense buffer). The worker's `varlen_piece_with`
+densifies a sparse token only where the trunk takes it; `MemCache::feeds` builds a token's key words from its
+non-zeros (no scan) and `mn_val` for misses only. Exact: every batch densified, every key, sample, shard and answer
+the same (tail.rs; driver/tests/prefix.rs `sparse_batches_are_the_dense_batches` against `toy_tail`'s
+`TailHistDenseGame`; session.rs; tests/memcache.rs bit for bit on four graphs). Games without sparse segments: every
+path as before. Measured (EoE, the farm worker): driver search ~52 -> ~38 s and feed ~23 -> ~16 s a 16-game window.
