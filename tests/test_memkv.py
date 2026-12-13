@@ -111,6 +111,7 @@ def test_cache_answers_as_without_it(monkeypatch, max_runs, layout):
     run_calls(ev, ref)
     st = ev.memcache.stats()
     assert st['calls'] == 8 and st['hits'] > st['tokens'] // 3 and st['collisions'] == 0 and st['clears'] == 0
+    assert st['resets'] == 1
     assert st['entries'] == st['misses'] and 0 < st['in_place'] <= st['hits']
     hs = histories(6, 11, 3)
     for s in range(3):
@@ -119,6 +120,19 @@ def test_cache_answers_as_without_it(monkeypatch, max_runs, layout):
         assert args[4].NT and np.isin(args[4].seg, net.mem).all()
         same(ev.evaluate(*args[:4], tail=args[4], ov=args[5]), ref.evaluate(*args[:4], tail=args[4], ov=args[5]))
 
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
+@pytest.mark.parametrize('device', ['cuda', 'cuda:0'])
+def test_cache_keeps_its_tokens_on_cuda(device):
+    """An evaluator on 'cuda' (no index: the run's evaluations) keeps its cache between calls: its pool reports
+    cuda:0, the same device (before: a new pool at every call, the cache never hit)."""
+    net = mem_net()
+    ev, ref = NetEvaluator(net, device), NetEvaluator(net, device, memory_cache_mb=0)
+    run_calls(ev, ref)
+    st = ev.memcache.stats()
+    assert st['resets'] == 1 and st['clears'] == 0 and st['hits'] > st['tokens'] // 3
+    assert st['entries'] == st['misses']
 
 def test_cache_tiny_budget_and_new_weights():
     net = mem_net()

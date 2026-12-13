@@ -10988,6 +10988,14 @@ same sums. Tests: tests/test_memkv.py. Measured (EoE, CPU): hit rate 99.7%; self
 without history (0.0 difference on identical batches); training x0.40 -> x0.46. `TokenGraphRunner` (CUDA graphs) has
 no memory support: a memory network's torch evaluator runs eager.
 
+The cache's pool is kept per device, and the device is compared normalised (`memkv._device`: 'cuda' without an index
+is the current device, cuda:0). Before that fix, an evaluator on 'cuda' (the run's evaluations: `infer_device`
+cuda) never matched its own pool, which reports cuda:0, so every call made a new pool. The cache was emptied before
+each batch, every memory token was embedded again, and the per-token host work ran on every token. eoe4's
+evaluations (vs the heuristic, the deck choice, real decks, Elo) ran about 20 times slower than eoe3's, and so did
+local CUDA self-play. CPU evaluators were never affected (all the measurements above are CPU). `stats()['resets']`
+counts the pools made (1 in a healthy run). Test: test_cache_keeps_its_tokens_on_cuda (CUDA only).
+
 ### 88.8 Sparse memory tokens in the driver's batches
 
 A game's `SearchGame::SPARSE_SEGS` (default its `PREFIX_SEGS`; its last segments, ascending, checked at compile time

@@ -45,6 +45,16 @@ def _ranges(starts, lens):
     return np.repeat(np.asarray(starts, np.int64) - (ends - lens), lens) + np.arange(int(ends[-1]), dtype=np.int64)
 
 
+def _device(device):
+    """`device` as its tensors report it: 'cuda' (no index) is the current CUDA device ('cuda:0'). A pool made on
+    torch.device('cuda') reports cuda:0, which never equals torch.device('cuda'): compared unnormalised, every call
+    made a new pool - the cache emptied before each batch, every token embedded again (eoe4's evaluations, 12-13)."""
+    d = torch.device(device)
+    if d.type == 'cuda' and d.index is None:
+        d = torch.device('cuda', torch.cuda.current_device())
+    return d
+
+
 class MemoryKVCache:
     """Memory tokens' keys / values by content (module docstring). `max_bytes`: the budget (default 256 MB); `stats()`
     the counts. Thread-safe (one lock a batch)."""
@@ -53,6 +63,7 @@ class MemoryKVCache:
         self.max_bytes = int(max_bytes)
         self.lock = threading.Lock()
         self.hits = self.misses = self.tokens = self.calls = self.clears = self.collisions = self.in_place = 0
+        self.resets = 0                                   # pools made for a new device / width (the first included)
         self._w = np.random.default_rng(0x6D656D6B76).integers(0, 1 << 62, 4096, dtype=np.int64).view(np.uint64) * \
             np.uint64(4) + np.uint64(1)                    # (odd weights: each column's bits mixed in)
         self._reset(None)
@@ -83,7 +94,7 @@ class MemoryKVCache:
 
     def stats(self):
         return {'calls': self.calls, 'tokens': self.tokens, 'hits': self.hits, 'misses': self.misses,
-                'collisions': self.collisions, 'clears': self.clears, 'in_place': self.in_place, 'entries': self.n - 1, 'bytes': self.nbytes(),
+                'collisions': self.collisions, 'clears': self.clears, 'in_place': self.in_place, 'resets': self.resets, 'entries': self.n - 1, 'bytes': self.nbytes(),
                 'hit_rate': self.hits / max(1, self.tokens)}
 
     def _grow(self, n_new):
@@ -172,12 +183,14 @@ class MemoryKVCache:
         bst = np.concatenate([np.zeros(1, np.int64), brk]).tolist()
         ben = np.concatenate([brk, np.full(1, NM, np.int64)]).tolist()
         bseg = mseg[bst].tolist()
-        if self.pool is None or self.pool.device != torch.device(device) or self.pool.shape[1] != dm2:
-            self._reset((torch.device(device), dm2))
+        dev = _device(device)
+        if self.pool is None or self.pool.device != dev or self.pool.shape[1] != dm2:
+            self._reset((dev, dm2))
+            self.resets += 1
         # the budget: room for every token of this batch, else a new generation (before any lookup)
         if self.n > 1 and self.nbytes() + NM * (dm2 * 4 + _ENTRY_OVERHEAD + 24) + 4 * int(vo[mi[-1] + 1] - vo[mi[0]]) \
                 > self.max_bytes:
-            self._reset((torch.device(device), dm2))
+            self._reset((dev, dm2))
             self.clears += 1
         # each run against the last run that began with the same tokens (in place: equal bits and slot -> its entry)
         tent = np.zeros(NM, np.int64)                     # entry; 0 none yet; -(1 + fresh row): embedded apart
