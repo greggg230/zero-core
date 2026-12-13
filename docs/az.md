@@ -10809,7 +10809,7 @@ on an EoE deck-choice-by-evaluator preset in every gate (ENGINE.md 279).
 
 ## 88. Memory segments: tail tokens the blocks read by cross-attention, and prefix stores (layout keys `memory`, `prefix`; mtg-zero's game history, 2026-12-12)
 
-**Why.** mtg-zero puts a game's whole history in every row (its ENGINE.md 285): ~240 tokens a row in EoE sealed, up to
+**Why.** mtg-zero puts a game's whole history in every row (its ENGINE.md 286): ~240 tokens a row in EoE sealed, up to
 ~1,100 in constructed, uncapped. As tail tokens (43.5) they join the trunk: every block's self-attention and MLP runs
 on them at every decision, and the driver's samples, the shards and the window store each game's history again in
 every row (O(n^2) a game). Measured there: self-play x0.29, shards x142, training x0.02. A **memory segment** keeps every
@@ -10941,8 +10941,8 @@ nothing changes for any game but one that declares them (mtg-zero's `mtg` layout
 
 ### 88.5 Measured
 
-See mtg-zero ENGINE.md 286 (the targets table: self-play, shards, training, against the same network without history
-and the first history layout; 286.5 the first cut, 286.14 with 88.6-88.8 and the stored links). In short (EoE, CPU,
+See mtg-zero ENGINE.md 287 (the targets table: self-play, shards, training, against the same network without history
+and the first history layout; 287.5 the first cut, 287.14 with 88.6-88.8 and the stored links). In short (EoE, CPU,
 against the network without history): the farm worker's self-play x0.47 -> x0.64-0.69, shards x3.5 -> x1.47 (c0),
 training x0.45 -> x0.49.
 
