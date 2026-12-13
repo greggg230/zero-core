@@ -45,6 +45,16 @@ def _ranges(starts, lens):
     return np.repeat(np.asarray(starts, np.int64) - (ends - lens), lens) + np.arange(int(ends[-1]), dtype=np.int64)
 
 
+def _up(a, device):
+    """numpy `a` on `device`: to CUDA through pinned memory without waiting (a pageable copy waits for the device
+    stream: for everything queued before it, an evaluator's graphs in flight included); elsewhere as `.to`."""
+    t = torch.from_numpy(np.ascontiguousarray(a))
+    d = torch.device(device)
+    if d.type == 'cuda':
+        return t.pin_memory().to(d, non_blocking=True)
+    return t.to(d)
+
+
 def _device(device):
     """`device` as its tensors report it: 'cuda' (no index) is the current CUDA device ('cuda:0'). A pool made on
     torch.device('cuda') reports cuda:0, which never equals torch.device('cuda'): compared unnormalised, every call
@@ -148,17 +158,19 @@ class MemoryKVCache:
             out[v[i:j]] = ~(U[h0:h0 + n] != c[r0:r0 + n]).any(1)
         return out
 
-    def prepare(self, model, tail, device, host_full=False):
+    def prepare(self, model, tail, device, host_full=False, embed=None):
         """A batch's tail (`rows.Tail`) for `model` (a TokenNet with memory segments) -> (the trunk's tail, a
         `rows.Tail` without memory tokens, None when it has none; `mem` = {'kv' [S, 2 dm] (row 0 the null slot's), 'full' int64 [B, M]} on
         `device`: `forward`'s; 'kv' may be the cache's own pool: a later call never writes a row a batch uses - an eviction
         makes a new pool). Inference only (no gradients); the caller's autocast applies to
         the tokens embedded here. `host_full`: 'full' stays a numpy array on the host (`infer.TokenGraphRunner` packs
-        it into its graphs' inputs)."""
+        it into its graphs' inputs). `embed`: what embeds the new tokens, `TokenNet.memory_kv_groups`' function of
+        numpy groups [(segment, slots int64 [n], floats float32 [n, its width])] -> keys / values [sum n, 2 dm] on
+        `device` (the graphs' captured one, `infer.TokenGraphRunner._mem_embed`); None: `memory_kv_groups` itself."""
         with self.lock, torch.inference_mode():
-            return self._prepare(model, tail, device, host_full)
+            return self._prepare(model, tail, device, host_full, embed)
 
-    def _prepare(self, model, tail, device, host_full=False):
+    def _prepare(self, model, tail, device, host_full=False, embed=None):
         B = tail.N
         segs = tail.seg
         lut = np.zeros(max(int(segs.max(initial=0)), max(model.mem)) + 1, bool)
@@ -167,8 +179,7 @@ class MemoryKVCache:
         dm2 = 2 * model.mem_dim
         if not ism.any():
             full = np.zeros((B, 0), np.int64)
-            return tail, {'kv': torch.zeros(1, dm2, device=device),
-                          'full': full if host_full else torch.from_numpy(full).to(device)}
+            return tail, {'kv': torch.zeros(1, dm2, device=device), 'full': full if host_full else _up(full, device)}
         allm = bool(ism.all())
         trunk = tail.select(~ism) if not allm else None
         mi = np.arange(tail.NT) if allm else np.flatnonzero(ism)
@@ -305,21 +316,23 @@ class MemoryKVCache:
             # one embedding of the tokens embedded here, a group per segment (`TokenNet.memory_kv_groups`), back in order
             fs, fl = np.concatenate(fseg), np.concatenate(fslot)
             order = np.argsort(fs, kind='stable')
-            t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(device)
             groups = []
             for sg in np.unique(fs).tolist():
                 q = order[fs[order] == sg]
-                groups.append((sg, t(fl[q]), t(np.stack([fresh[i] for i in q.tolist()]).view(np.float32))))
+                groups.append((sg, np.ascontiguousarray(fl[q]), np.stack([fresh[i] for i in q.tolist()]).view(np.float32)))
             # (kept as float32: an autocast's bfloat16 keys / values are exact in it, and the read casts them back)
-            kv = model.memory_kv_groups(groups).float()
+            if embed is not None:
+                kv = embed(groups).float()
+            else:
+                kv = model.memory_kv_groups([(sg, _up(sl, device), _up(v, device)) for sg, sl, v in groups]).float()
             if nf > 1 and not np.array_equal(order, np.arange(nf)):
                 back = np.empty(nf, np.int64)
                 back[order] = np.arange(nf)
-                kv = kv[torch.from_numpy(back).to(kv.device)]
+                kv = kv[_up(back, kv.device)]
             fe = np.concatenate(fents)
             new = np.flatnonzero(fe > 0)
             if len(new):
-                self.pool[torch.from_numpy(fe[new]).to(self.pool.device)] = kv[torch.from_numpy(new).to(kv.device)]
+                self.pool[_up(fe[new], self.pool.device)] = kv[_up(new, kv.device)]
         # the runs remembered (bits copied: the batch's arrays are not ours), the oldest forgotten past _MEMO_RUNS
         for (a, b, s), key, U in zip(zip(bst, ben, bseg), keys, views):
             old = self.memo.pop(key, None)
@@ -341,16 +354,15 @@ class MemoryKVCache:
         else:
             cached = tent > 0
             ue, uinv = np.unique(tent[cached], return_inverse=True)
-            src = self.pool.index_select(0, torch.from_numpy(np.concatenate([np.zeros(1, np.int64), ue])).to(
-                self.pool.device))
+            src = self.pool.index_select(0, _up(np.concatenate([np.zeros(1, np.int64), ue]), self.pool.device))
             tsrc = np.zeros(NM, np.int64)
             tsrc[cached] = 1 + uinv.reshape(-1)
             fr = -tent[apart] - 1
             tsrc[apart] = 1 + len(ue) + np.arange(len(apart))
-            src = torch.cat([src, kv[torch.from_numpy(fr).to(kv.device)]])
+            src = torch.cat([src, kv[_up(fr, kv.device)]])
         cnt = np.bincount(row, minlength=B)
         M = int(cnt.max())
         pos = np.arange(NM) - np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)[:-1]])[row]
         full = np.full((B, M), -1, np.int64)
         full[row, pos] = tsrc
-        return trunk, {'kv': src, 'full': full if host_full else torch.from_numpy(full).to(device)}
+        return trunk, {'kv': src, 'full': full if host_full else _up(full, device)}

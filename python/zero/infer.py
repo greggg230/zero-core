@@ -484,7 +484,13 @@ class TokenGraphRunner:
     graph is captured (its replays keep those kernels) - the run setting infer_precision 'bf16' / 'tf32' (opt-in,
     docs/az.md 57: the answers move by that rounding). The answers
     are eager's up to float32 rounding (other matrix shapes: docs/az.md 10.6 has the measured
-    differences); deterministic for a given batch."""
+    differences); deterministic for a given batch.
+
+    A network with memory segments (docs/az.md 88.7): each batch's memory is split from its tail by the evaluator's
+    key / value cache (`memcache`, NetEvaluator's; None: a cache per batch), the trunk's tail goes through the graphs
+    as any tail, and the cache's rows the batch uses are copied into a graph-owned buffer before the replay (the
+    graphs never read the cache's pool), each row's references into it a graph input; graphs keyed by (rows, tokens,
+    tail tokens, overrides, M, S), M a row's most memory tokens and S 1 + the rows used, both `tail_bucket`'s steps."""
 
     def __init__(self, model, amp=False, chunks=1, tf32=False):
         from .net import TokenNet
@@ -573,7 +579,7 @@ class TokenGraphRunner:
             # for the graphs in flight)
             self.seg_nk = model.seg_nk.cpu().numpy()
             self.pos_seg = model.pos_seg.cpu().numpy()
-        # memory segments (docs/az.md 88.9): each batch's memory split from its tail by the evaluator's key / value cache
+        # memory segments (docs/az.md 88.7): each batch's memory split from its tail by the evaluator's key / value cache
         # (`memkv.MemoryKVCache.prepare`; the graphs take the trunk's tail as any tail); the cache's rows the batch uses
         # copied into a graph-owned buffer before the replay (never the live pool: it grows, and is replaced on a
         # clear), each row's references into that buffer a graph input; graphs keyed by M and S bucketed too
@@ -582,6 +588,8 @@ class TokenGraphRunner:
         self.mem_ctx = contextlib.nullcontext        # the arithmetic the cache embeds new tokens under (the evaluator's)
         self.kvbuf = None                            # the graphs' memory keys / values (row 0 the null slot's zeros)
         self.gmem = {}                               # graph -> (its keys / values view [Sp, 2 dm], its gather's rows)
+        self.egraphs = {}                            # (segment, rows) -> the cache's new tokens' embedding, captured
+        self.mem_embedded = 0                        # new memory tokens embedded through those graphs
 
     def refresh(self):
         """Nothing to do: the graphs read the model's parameters, which set_weights rewrites in place."""
@@ -618,7 +626,7 @@ class TokenGraphRunner:
             e += _al(4 * NOp)
             o['tval'] = e
             e += _al((NTp * self.Wt + 1) // 2)
-        if Mp is not None:                           # (memory, docs/az.md 88.9: each row's references, the gather's rows)
+        if Mp is not None:                           # (memory, docs/az.md 88.7: each row's references, the gather's rows)
             o['mfull'] = e
             e += _al(Bp * Mp)
             o['mu'] = e
@@ -642,10 +650,60 @@ class TokenGraphRunner:
             from .memkv import MemoryKVCache
             cache = MemoryKVCache()
         with self.mem_ctx():
-            trunk, m = cache.prepare(self.net, tail, self.dev, host_full=True)
+            trunk, m = cache.prepare(self.net, tail, self.dev, host_full=True, embed=self._mem_embed)
         if trunk is None:
             trunk = type(tail).empty(tail.N, tail._src())
         return trunk, (m['kv'], m['full'])
+
+    def _mem_embed(self, groups):
+        """The cache's new tokens' keys / values (`memkv.MemoryKVCache.prepare`'s `embed`): `TokenNet.memory_kv_groups`
+        of each group (a memory segment's tokens: numpy slots [n], floats [n, its width]) through a graph captured per
+        (segment, n padded to `tail_bucket`'s steps; the padding a zero token at the segment's first slot) -> [sum n,
+        2 dm], a tensor of its own. The same function as the eager cache's, on more rows (float32 rounding); dozens of
+        small kernels a call replayed as one."""
+        outs = []
+        for j, slot, val in groups:
+            n = len(slot)
+            Np = tail_bucket(n)
+            g = self.egraphs.get((j, Np))
+            if g is None:
+                g = self.egraphs[(j, Np)] = self._embed_graph(j, Np, val.shape[1])
+            graph, sl, vl, out = g
+            hs = torch.full((Np,), int(self.net.segs[j]['count']), dtype=torch.int64)
+            hv = torch.zeros((Np, vl.shape[1]), dtype=torch.float32)
+            hs[:n] = torch.from_numpy(np.ascontiguousarray(slot, np.int64))
+            hv[:n] = torch.from_numpy(np.ascontiguousarray(val, np.float32))
+            with torch.inference_mode(False):
+                sl.copy_(hs.pin_memory(), non_blocking=True)
+                vl.copy_(hv.pin_memory(), non_blocking=True)
+                graph.replay()
+            outs.append(out[:n])
+            self.mem_embedded += n
+        return torch.cat(outs)
+
+    def _embed_graph(self, j, Np, w):
+        """`_mem_embed`'s graph of segment j's Np tokens of width w -> (graph, slots [Np], floats [Np, w], keys / values
+        [Np, 2 dm]): its own inputs and output."""
+        net = self.net
+        with torch.inference_mode(False), torch.no_grad():
+            sl = torch.full((Np,), int(net.segs[j]['count']), dtype=torch.int64, device=self.dev)
+            vl = torch.zeros((Np, w), dtype=torch.float32, device=self.dev)
+
+            def run():
+                with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.amp):
+                    return net.memory_kv_groups([(j, sl, vl)]).float()
+            with _capture_ctx(self.tf32):
+                side = new_stream(self.dev)
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    for _ in range(2):
+                        run()
+                torch.cuda.current_stream().wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with capturing(graph, self.pool, self.dev):
+                    out = run()
+        self.captures += 1
+        return graph, sl, vl, out
 
     @staticmethod
     def _mem_plan(mem):
@@ -875,7 +933,7 @@ class TokenGraphRunner:
                     if self.net.option_pointers:
                         ov = {k: oint[i * NOp:(i + 1) * NOp] for i, k in enumerate(('row', 'act', 'ref', 'col'))}
                 mem = None
-                if Mp is not None:                   # (memory, docs/az.md 88.9: the graph's own keys / values rows)
+                if Mp is not None:                   # (memory, docs/az.md 88.7: the graph's own keys / values rows)
                     mfull = IN[o['mfull']:o['mfull'] + Bp * Mp].view(Bp, Mp)
                     mu = IN[o['mu']:o['mu'] + Sp - 1]
                     mfull.fill_(-1)
@@ -1178,7 +1236,7 @@ class TokenGraphRunner:
         """`launch` / `launch_sparse` of a network with tail segments or pointer overrides (docs/az.md 43.7):
         the rows of at most LONG_T tokens (head tokens + tail tokens) through the graph of (rows, tokens,
         tail tokens, overrides), each padded; the longer rows evaluated eagerly now (`_eager_rows`), their
-        answers merged by `result`. A network with memory segments (docs/az.md 88.9): the tail's memory split off
+        answers merged by `result`. A network with memory segments (docs/az.md 88.7): the tail's memory split off
         first (`_mem_split`; `mem` given: `tail` is a trunk's tail already, a part of a batch split so), the graphs
         keyed by (rows, tokens, the trunk's tail tokens, overrides, M, S)."""
         self._tail_args(tail, ov)
@@ -1314,7 +1372,7 @@ class TokenGraphRunner:
                     kw['tail'] = tt.to_torch(dev)
                 if net.option_pointers:
                     kw['ov'] = ov_torch(R.resolve(tt, ov.take(rows), off, act, self.lay), dev)
-                if mem is not None:                  # (the rows' memory, the cache's: docs/az.md 88.9)
+                if mem is not None:                  # (the rows' memory, the cache's: docs/az.md 88.7)
                     kw['mem'] = {'kv': mem[0], 'full': torch.from_numpy(np.ascontiguousarray(mem[1][a:b])).to(dev)}
                 xt = torch.from_numpy(np.ascontiguousarray(x[a:b], dtype=np.float32)).to(dev)
                 nt = torch.from_numpy(np.asarray(n_players[a:b], np.int64)).to(dev)
@@ -1566,7 +1624,8 @@ class NetEvaluator:
 
     `memory_cache_mb` (a network with memory segments, docs/az.md 88.6): the eager forwards' cache of memory tokens'
     keys / values (`memkv.MemoryKVCache`, at most this many MB; default 256, 0 off) - each distinct token embedded
-    once, not at every leaf; the answers those without it to float rounding. Emptied on new weights."""
+    once, not at every leaf; the answers those without it to float rounding. Emptied on new weights. The token
+    network's CUDA graphs (`graphs`) take their memory from it too (docs/az.md 88.7)."""
 
     def __init__(self, model, device='cpu', graphs=None, workers=1, allow_mismatch=False, max_rows=None,
                  token_chunks=1, precision='fp32', memory_cache_mb=None):
@@ -1716,7 +1775,7 @@ class NetEvaluator:
     def _token_runner(self):
         r = TokenGraphRunner(self.model, chunks=self.token_chunks, amp=self.amp, tf32=self.tf32)
         # (a memory network's graphs take the memory's keys / values from this evaluator's cache, embedding new tokens
-        # under its eager arithmetic: docs/az.md 88.9)
+        # under its eager arithmetic: docs/az.md 88.7)
         r.memcache, r.mem_ctx = self.memcache, self._fwd_ctx
         return r
 

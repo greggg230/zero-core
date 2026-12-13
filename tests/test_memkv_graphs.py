@@ -1,4 +1,4 @@
-"""CUDA graphs of a network with memory segments (docs/az.md 88.9): `TokenGraphRunner` through `NetEvaluator` against
+"""CUDA graphs of a network with memory segments (docs/az.md 88.7): `TokenGraphRunner` through `NetEvaluator` against
 the eager evaluator with its key / value cache (docs/az.md 88.7) - growing histories (the cache's hits), rows without
 memory and batches without any, a cache cleared between calls, new weights, a budget so small that every call makes a
 new pool, two launches in flight with the cache replaced between them (the graphs' inputs are their own copies, never
