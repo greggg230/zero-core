@@ -229,7 +229,8 @@ def make(src, out, rows=8192, seed=0):
     if W.ov is not None:
         s.update(ov_off=W.ov.off, ov_opt=W.ov.opt, ov_tok=W.ov.tok)
     iters = sorted({m.get('iter') for m in metas if m.get('iter') is not None})
-    meta = {k: metas[0][k] for k in ('game', 'features', 'actions') if k in metas[0]}
+    # the game with its layout record (docs/az.md 73: an aliased name without one reads as its older game)
+    meta = {k: metas[0][k] for k in ('game', 'game_layout', 'features', 'actions') if k in metas[0]}
     if lay:
         meta.update({k: metas[0][k] for k in ('t_segs', 'option_pointers', 'max_row_tokens', 'p_segs') if k in metas[0]},
                     x_format='sparse')
