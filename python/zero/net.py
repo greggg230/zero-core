@@ -1370,7 +1370,9 @@ class TokenNet(nn.Module):
             dig = (blk @ tab[0]).round().long()
             ok = ((blk @ tab[1]) > 0.5).all(1)
         idx = (dig * tab[2]).sum(1)
-        return torch.where(ok & (idx < self.vocab), idx, torch.full_like(idx, self.vocab))
+        # (idx >= 0 too: every tail token's digits are decoded for every identity layout, and another segment's floats
+        # at these columns are not digits - a negative index there, unused, would still fault the embedding's gather)
+        return torch.where(ok & (idx >= 0) & (idx < self.vocab), idx, torch.full_like(idx, self.vocab))
 
     def _digit_tables(self, idspec, dev, dtype):
         """(digit values [R, n_digits], digit indicators [R, n_digits], mixed-radix multipliers [n_digits]) of an
@@ -2067,8 +2069,9 @@ class TokenNet(nn.Module):
             tj = (full - n_tok).clamp(0, NT - 1)
             segc = tail['seg'].clamp(0, len(self.segs) - 1)
             tailc = dict(tail, seg=segc)
-            if self.mem:
-                # (docs/az.md 88: the trunk's tail only - the memory is `mem`)
+            if self.mem and not _capturing(full):
+                # (docs/az.md 88: the trunk's tail only - the memory is `mem`; in a graph capture no flag is read: the
+                # graphs' host checks the trunk's tail, `infer.TokenGraphRunner._check_tail_host` / `pack_tail_tokens`)
                 flags['mem'] = self.seg_ismem[segc].any()
         elif not _capturing(full) and bool((keep & ((full < 0) | tl)).any()):
             raise ValueError(f'forward_static: a token position of `full` outside [0, {n_tok}) and no tail tokens')

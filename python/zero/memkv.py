@@ -148,16 +148,17 @@ class MemoryKVCache:
             out[v[i:j]] = ~(U[h0:h0 + n] != c[r0:r0 + n]).any(1)
         return out
 
-    def prepare(self, model, tail, device):
+    def prepare(self, model, tail, device, host_full=False):
         """A batch's tail (`rows.Tail`) for `model` (a TokenNet with memory segments) -> (the trunk's tail, a
         `rows.Tail` without memory tokens, None when it has none; `mem` = {'kv' [S, 2 dm] (row 0 the null slot's), 'full' int64 [B, M]} on
         `device`: `forward`'s; 'kv' may be the cache's own pool: a later call never writes a row a batch uses - an eviction
         makes a new pool). Inference only (no gradients); the caller's autocast applies to
-        the tokens embedded here."""
+        the tokens embedded here. `host_full`: 'full' stays a numpy array on the host (`infer.TokenGraphRunner` packs
+        it into its graphs' inputs)."""
         with self.lock, torch.inference_mode():
-            return self._prepare(model, tail, device)
+            return self._prepare(model, tail, device, host_full)
 
-    def _prepare(self, model, tail, device):
+    def _prepare(self, model, tail, device, host_full=False):
         B = tail.N
         segs = tail.seg
         lut = np.zeros(max(int(segs.max(initial=0)), max(model.mem)) + 1, bool)
@@ -165,8 +166,9 @@ class MemoryKVCache:
         ism = lut[segs]
         dm2 = 2 * model.mem_dim
         if not ism.any():
-            return tail, {'kv': torch.zeros(1, dm2, device=device), 'full': torch.zeros(B, 0, dtype=torch.long,
-                                                                                            device=device)}
+            full = np.zeros((B, 0), np.int64)
+            return tail, {'kv': torch.zeros(1, dm2, device=device),
+                          'full': full if host_full else torch.from_numpy(full).to(device)}
         allm = bool(ism.all())
         trunk = tail.select(~ism) if not allm else None
         mi = np.arange(tail.NT) if allm else np.flatnonzero(ism)
@@ -351,4 +353,4 @@ class MemoryKVCache:
         pos = np.arange(NM) - np.concatenate([np.zeros(1, np.int64), np.cumsum(cnt)[:-1]])[row]
         full = np.full((B, M), -1, np.int64)
         full[row, pos] = tsrc
-        return trunk, {'kv': src, 'full': torch.from_numpy(full).to(device)}
+        return trunk, {'kv': src, 'full': full if host_full else torch.from_numpy(full).to(device)}

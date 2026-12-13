@@ -573,6 +573,15 @@ class TokenGraphRunner:
             # for the graphs in flight)
             self.seg_nk = model.seg_nk.cpu().numpy()
             self.pos_seg = model.pos_seg.cpu().numpy()
+        # memory segments (docs/az.md 88.9): each batch's memory split from its tail by the evaluator's key / value cache
+        # (`memkv.MemoryKVCache.prepare`; the graphs take the trunk's tail as any tail); the cache's rows the batch uses
+        # copied into a graph-owned buffer before the replay (never the live pool: it grows, and is replaced on a
+        # clear), each row's references into that buffer a graph input; graphs keyed by M and S bucketed too
+        self.mem = bool(getattr(model, 'mem', None))
+        self.memcache = None                         # NetEvaluator's cache (None: a new one per batch, nothing kept)
+        self.mem_ctx = contextlib.nullcontext        # the arithmetic the cache embeds new tokens under (the evaluator's)
+        self.kvbuf = None                            # the graphs' memory keys / values (row 0 the null slot's zeros)
+        self.gmem = {}                               # graph -> (its keys / values view [Sp, 2 dm], its gather's rows)
 
     def refresh(self):
         """Nothing to do: the graphs read the model's parameters, which set_weights rewrites in place."""
@@ -594,7 +603,7 @@ class TokenGraphRunner:
                 self.ibuf = torch.zeros(max(L, 1 << 16), dtype=torch.int64, device=self.dev)
         return self.ibuf
 
-    def _layout(self, Bp, Tp, NTp=None, NOp=None):
+    def _layout(self, Bp, Tp, NTp=None, NOp=None, Mp=None, Sp=None):
         """A graph's integer inputs as regions of the shared buffer (`_ibuf`) -> ({name: offset}, words): n [Bp], ntok
         [Bp], full [Bp * Tp]; with tails / overrides (NTp not None) tint [3 * NTp] (rows, segments, slots), oint [4 *
         NOp] (rows, actions, refs, columns), tval [NTp, Wt] float32. A launch uploads the same layout after its own
@@ -609,7 +618,68 @@ class TokenGraphRunner:
             e += _al(4 * NOp)
             o['tval'] = e
             e += _al((NTp * self.Wt + 1) // 2)
+        if Mp is not None:                           # (memory, docs/az.md 88.9: each row's references, the gather's rows)
+            o['mfull'] = e
+            e += _al(Bp * Mp)
+            o['mu'] = e
+            e += _al(Sp - 1)
         return o, e
+
+    def _kvbuf(self, S):
+        """The graphs' memory keys / values buffer, at least S rows, zeros (a bigger one is a new buffer: the graphs
+        before keep theirs; row 0, the null slot's, is never written)."""
+        if self.kvbuf is None or self.kvbuf.shape[0] < S:
+            with torch.inference_mode(False):
+                self.kvbuf = torch.zeros(max(S, 1024), 2 * self.net.mem_dim, dtype=torch.float32, device=self.dev)
+        return self.kvbuf
+
+    def _mem_split(self, tail):
+        """A batch's tail -> (the trunk's tail, a `rows.Tail` without memory tokens; (the keys / values source
+        [S, 2 dm] on the device, each row's references into it: int64 numpy [B, M], -1 padding)): the cache's
+        `prepare`, as the eager forward's (`NetEvaluator._torch_tail`)."""
+        cache = self.memcache
+        if cache is None:
+            from .memkv import MemoryKVCache
+            cache = MemoryKVCache()
+        with self.mem_ctx():
+            trunk, m = cache.prepare(self.net, tail, self.dev, host_full=True)
+        if trunk is None:
+            trunk = type(tail).empty(tail.N, tail._src())
+        return trunk, (m['kv'], m['full'])
+
+    @staticmethod
+    def _mem_plan(mem):
+        """A batch's memory (`_mem_split`'s) -> (Mp, Sp, the source rows it uses [U], each reference's place among
+        them): M (a row's most memory tokens) padded to `tail_bucket`'s steps, S = 1 + the rows used, padded so."""
+        f = mem[1]
+        used = f >= 0
+        u, inv = np.unique(f[used], return_inverse=True)
+        return tail_bucket(f.shape[1]), 1 + tail_bucket(len(u)), u, inv.reshape(-1)
+
+    def _mem_pack(self, mem, plan, B, Bp, I, at):
+        """A batch's memory into a set's upload words `I` at `_layout`'s regions `at` (mfull, mu): each row's
+        references 1 + the place of its source row among the rows used (-1 padding, the padding rows all -1), the
+        used rows padded with 0 (the null row: zeros)."""
+        Mp, Sp, u, inv = plan
+        f = mem[1]
+        a = I[at[0]:at[0] + Bp * Mp].reshape(Bp, Mp)
+        a[:] = -1
+        if inv.size:
+            sub = a[:B, :f.shape[1]]
+            sub[f >= 0] = 1 + inv
+        m = I[at[1]:at[1] + Sp - 1]
+        m[:len(u)] = u
+        m[len(u):] = 0
+
+    def _mem_gather(self, graph, mem):
+        """Before a replay (on the device stream, after its inputs' copy): the rows the batch uses copied from the
+        cache's source into the graph's keys / values buffer (rows 1..; its padding rows the null row's zeros)."""
+        kv, mu = self.gmem[graph]
+        if mu.shape[0]:
+            src = mem[0]
+            if src.dtype != torch.float32:
+                src = src.float()
+            torch.index_select(src, 0, mu, out=kv[1:])
 
     @staticmethod
     def _up_head(nnz, nb):
@@ -750,13 +820,15 @@ class TokenGraphRunner:
                                      b[2], b[3])
         return k, b
 
-    def _run(self, x, n, full, ntok, tail=None, ov=None):
+    def _run(self, x, n, full, ntok, tail=None, ov=None, mem=None):
         from .net import aux_answer
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.amp):
-            if tail is None and ov is None:
+            if tail is None and ov is None and mem is None:
                 r = self.net.forward_static(x, n, full, ntok, aux=bool(self.layout))
-            else:
+            elif mem is None:
                 r = self.net.forward_static(x, n, full, ntok, aux=bool(self.layout), tail=tail, ov=ov)
+            else:
+                r = self.net.forward_static(x, n, full, ntok, aux=bool(self.layout), tail=tail, ov=ov, mem=mem)
         plog, vlog, mar = r[:3]
         out = torch.cat([plog.float(), torch.softmax(vlog.float(), 1), mar.float()], 1)
         aux = None
@@ -781,12 +853,13 @@ class TokenGraphRunner:
             ov['ref'].fill_(-1)
             ov['col'].zero_()
 
-    def _graph(self, Bp, Tp, NTp=None, NOp=None):
-        key = (Bp, Tp) if NTp is None else (Bp, Tp, NTp, NOp)
+    def _graph(self, Bp, Tp, NTp=None, NOp=None, Mp=None, Sp=None):
+        key = (Bp, Tp) if NTp is None else (Bp, Tp, NTp, NOp) if Mp is None else (Bp, Tp, NTp, NOp, Mp, Sp)
         g = self.graphs.get(key)
         if g is None:
             _, X = self._inputs(Bp)
-            o, L = self._layout(Bp, Tp, NTp, NOp)
+            o, L = self._layout(Bp, Tp, NTp, NOp, Mp, Sp)
+            KV = self._kvbuf(Sp) if Mp is not None else None
             IN = self._ibuf(L)
             with torch.inference_mode(False), torch.no_grad():
                 # (the views of the shared inputs made outside inference mode: normal tensors the graph's copy writes)
@@ -801,6 +874,13 @@ class TokenGraphRunner:
                                 'val': tv[:NTp * self.Wt].view(NTp, self.Wt)}
                     if self.net.option_pointers:
                         ov = {k: oint[i * NOp:(i + 1) * NOp] for i, k in enumerate(('row', 'act', 'ref', 'col'))}
+                mem = None
+                if Mp is not None:                   # (memory, docs/az.md 88.9: the graph's own keys / values rows)
+                    mfull = IN[o['mfull']:o['mfull'] + Bp * Mp].view(Bp, Mp)
+                    mu = IN[o['mu']:o['mu'] + Sp - 1]
+                    mfull.fill_(-1)
+                    mu.zero_()
+                    mem = {'kv': KV[:Sp], 'full': mfull}
                 n.fill_(2)
                 full.zero_()
                 ntok.fill_(1)
@@ -810,11 +890,13 @@ class TokenGraphRunner:
                     side.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(side):
                         for _ in range(2):           # warm-up (cuBLAS, the attention kernels)
-                            self._run(x, n, full, ntok, tail, ov)
+                            self._run(x, n, full, ntok, tail, ov, mem)
                     torch.cuda.current_stream().wait_stream(side)
                     graph = torch.cuda.CUDAGraph()
                     with capturing(graph, self.pool, self.dev):
-                        out, aux = self._run(x, n, full, ntok, tail, ov)
+                        out, aux = self._run(x, n, full, ntok, tail, ov, mem)
+            if mem is not None:
+                self.gmem[graph] = (mem['kv'], mu)
             g = self.graphs[key] = (graph, x, reg, o, out, aux)
             self.captures += 1
         return g
@@ -841,15 +923,22 @@ class TokenGraphRunner:
         if self.chunks > 1:
             if x.shape[1] != self.F:
                 x = x[:, :self.F] if x.shape[1] > self.F else np.pad(x, ((0, 0), (0, self.F - x.shape[1])))
-            cnt = token_presence(x, self.pidx).sum(1) + (tail.counts() if tail is not None else 0)
+            cnt = token_presence(x, self.pidx).sum(1) + (self._trunk_counts(tail) if tail is not None else 0)
             parts = chunk_rows(cnt, self.chunks)
             if parts is not None:
                 return self._launch_parts(x, None, n_players, opt_off, opt_action, brows, tail, ov, parts)
         return self._launch1(x, n_players, opt_off, opt_action, brows, tail, ov)
 
-    def _launch1(self, x, n_players, opt_off, opt_action, brows=None, tail=None, ov=None):
+    def _trunk_counts(self, tail):
+        """A tail's tokens per row the trunk takes (a memory token is not one: docs/az.md 88.1)."""
+        if not self.mem:
+            return tail.counts()
+        keep = ~np.isin(np.asarray(tail.seg, np.int64), self.net.mem)
+        return np.bincount(np.repeat(np.arange(tail.N), tail.counts())[keep], minlength=tail.N).astype(np.int64)
+
+    def _launch1(self, x, n_players, opt_off, opt_action, brows=None, tail=None, ov=None, mem=None):
         if self.tailnet or tail is not None or ov is not None:
-            return self._launch_tails(x, None, n_players, opt_off, opt_action, brows, tail, ov)
+            return self._launch_tails(x, None, n_players, opt_off, opt_action, brows, tail, ov, mem)
         B = x.shape[0]
         Bp = -(-B // ROW_STEP) * ROW_STEP
         if x.shape[1] != self.F:
@@ -981,16 +1070,18 @@ class TokenGraphRunner:
         in: the same floats wherever the graphs read) - no dense row on the host. The answers are
         `launch`'s on the densified rows, bit for bit. `tail` / `ov`: as `launch`'s."""
         if self.chunks > 1:
-            cnt = self.presence_sparse(xs_off, xs_idx, xs_val).sum(1) + (tail.counts() if tail is not None else 0)
+            cnt = self.presence_sparse(xs_off, xs_idx, xs_val).sum(1) + (self._trunk_counts(tail) if tail is not None else 0)
             parts = chunk_rows(cnt, self.chunks)
             if parts is not None:
                 sp = (np.asarray(xs_off, np.int64), np.asarray(xs_idx), np.asarray(xs_val))
                 return self._launch_parts(None, sp, n_players, opt_off, opt_action, brows, tail, ov, parts)
         return self._launch_sparse1(xs_off, xs_idx, xs_val, n_players, opt_off, opt_action, brows, tail, ov)
 
-    def _launch_sparse1(self, xs_off, xs_idx, xs_val, n_players, opt_off, opt_action, brows=None, tail=None, ov=None):
+    def _launch_sparse1(self, xs_off, xs_idx, xs_val, n_players, opt_off, opt_action, brows=None, tail=None, ov=None,
+                        mem=None):
         if self.tailnet or tail is not None or ov is not None:
-            return self._launch_tails(None, (xs_off, xs_idx, xs_val), n_players, opt_off, opt_action, brows, tail, ov)
+            return self._launch_tails(None, (xs_off, xs_idx, xs_val), n_players, opt_off, opt_action, brows, tail, ov,
+                                      mem)
         xs_off = np.ascontiguousarray(xs_off, np.int64)
         B = len(xs_off) - 1
         Bp = -(-B // ROW_STEP) * ROW_STEP
@@ -1042,7 +1133,8 @@ class TokenGraphRunner:
         """A batch's padded tail (numpy) is this network's (R5): tail segments, slots at or past the head and
         below 2^32, rows in [0, B) ascending, floats [NT, Wt]."""
         NT = len(ts)
-        if tv.ndim != 2 or tv.shape != (NT, self.Wt) or len(tr) != NT or len(tsl) != NT:
+        # (an empty tail's floats may be of any width: a memory network's trunk tail made empty, `_mem_split`)
+        if tv.ndim != 2 or tv.shape != (NT, self.Wt if NT else tv.shape[1]) or len(tr) != NT or len(tsl) != NT:
             raise ValueError(f"TokenGraphRunner: a tail of {NT} tokens with floats {tv.shape} (the network's tail "
                              f"width {self.Wt})")
         if not NT:
@@ -1082,12 +1174,16 @@ class TokenGraphRunner:
 
 
 
-    def _launch_tails(self, x, sp, n_players, opt_off, opt_action, brows, tail, ov):
+    def _launch_tails(self, x, sp, n_players, opt_off, opt_action, brows, tail, ov, mem=None):
         """`launch` / `launch_sparse` of a network with tail segments or pointer overrides (docs/az.md 43.7):
         the rows of at most LONG_T tokens (head tokens + tail tokens) through the graph of (rows, tokens,
         tail tokens, overrides), each padded; the longer rows evaluated eagerly now (`_eager_rows`), their
-        answers merged by `result`."""
+        answers merged by `result`. A network with memory segments (docs/az.md 88.9): the tail's memory split off
+        first (`_mem_split`; `mem` given: `tail` is a trunk's tail already, a part of a batch split so), the graphs
+        keyed by (rows, tokens, the trunk's tail tokens, overrides, M, S)."""
         self._tail_args(tail, ov)
+        if self.mem and mem is None:
+            tail, mem = self._mem_split(tail)
         if x is not None:
             B = x.shape[0]
             if x.shape[1] != self.F:
@@ -1099,7 +1195,7 @@ class TokenGraphRunner:
             B = len(xs_off) - 1
             # (packed off the GIL straight into a buffer set: docs/az.md 43.12; a batch with a row of more than LONG_T
             # tokens goes on below, its rows split)
-            h = self._graph_tails_sparse(B, sp, n_players, opt_off, opt_action, brows, tail, ov)
+            h = self._graph_tails_sparse(B, sp, n_players, opt_off, opt_action, brows, tail, ov, mem)
             if h is not None:
                 return h
             P = self.presence_sparse(*sp)
@@ -1107,7 +1203,7 @@ class TokenGraphRunner:
         cnt = P.sum(1) + tcnt
         long = cnt > LONG_T
         if not long.any():
-            return self._graph_tails(B, x, sp, P, tcnt, cnt, n_players, opt_off, opt_action, brows, tail, ov)
+            return self._graph_tails(B, x, sp, P, tcnt, cnt, n_players, opt_off, opt_action, brows, tail, ov, mem)
         short, lng = np.flatnonzero(~long), np.flatnonzero(long)
         brows = np.asarray([] if brows is None else brows, np.int64)
         where = np.full(B, -1, np.int64)
@@ -1126,17 +1222,18 @@ class TokenGraphRunner:
                 ii = np.repeat(o0 - xo[:-1], o1 - o0) + np.arange(xo[-1])
                 xx = (xo, sp[1][ii], sp[2][ii])
             return (xx, np.asarray(n_players)[rows], off, act, br,
-                    None if tail is None else tail.take(rows), None if ov is None else ov.take(rows))
+                    None if tail is None else tail.take(rows), None if ov is None else ov.take(rows),
+                    None if mem is None else (mem[0], mem[1][rows]))
         h = None
         if len(short):
-            xx, nn, off, act, br, tt, oo = part(short)
-            h = (self._launch1(xx, nn, off, act, br if len(br) else None, tt, oo) if x is not None else
-                 self._launch_sparse1(*xx, nn, off, act, br if len(br) else None, tt, oo))
-        xx, nn, off, act, br, tt, oo = part(lng)
+            xx, nn, off, act, br, tt, oo, mm = part(short)
+            h = (self._launch1(xx, nn, off, act, br if len(br) else None, tt, oo, mm) if x is not None else
+                 self._launch_sparse1(*xx, nn, off, act, br if len(br) else None, tt, oo, mm))
+        xx, nn, off, act, br, tt, oo, mm = part(lng)
         if x is None:
             from .protocol import densify
             xx = densify(*xx, self.F)
-        o, aux = self._eager_rows(xx, nn, off, act, br, tt, oo, cnt[lng])
+        o, aux = self._eager_rows(xx, nn, off, act, br, tt, oo, cnt[lng], mm)
         self.long_rows += len(lng)
         return _Split(h=h, o=o, aux=aux, short=short, long=lng, B=B, n_players=n_players, opt_off=opt_off,
                       opt_action=opt_action, brows=brows)
@@ -1188,7 +1285,7 @@ class TokenGraphRunner:
             return pri, value, margin, aux
         return pri, value, margin
 
-    def _eager_rows(self, x, n_players, opt_off, opt_action, brows, tail, ov, cnt):
+    def _eager_rows(self, x, n_players, opt_off, opt_action, brows, tail, ov, cnt, mem=None):
         """Rows of more than LONG_T tokens through the eager forward, in groups whose attention matrices stay
         under LONG_BYTES (at least one row a group) -> (their outputs [L, actions + 2 seats] as the graphs'
         `out`, their root belief rows' auxiliary predictions [len(brows), W] or None)."""
@@ -1217,6 +1314,8 @@ class TokenGraphRunner:
                     kw['tail'] = tt.to_torch(dev)
                 if net.option_pointers:
                     kw['ov'] = ov_torch(R.resolve(tt, ov.take(rows), off, act, self.lay), dev)
+                if mem is not None:                  # (the rows' memory, the cache's: docs/az.md 88.9)
+                    kw['mem'] = {'kv': mem[0], 'full': torch.from_numpy(np.ascontiguousarray(mem[1][a:b])).to(dev)}
                 xt = torch.from_numpy(np.ascontiguousarray(x[a:b], dtype=np.float32)).to(dev)
                 nt = torch.from_numpy(np.asarray(n_players[a:b], np.int64)).to(dev)
                 gb = np.flatnonzero(isb[a:b])
@@ -1230,7 +1329,7 @@ class TokenGraphRunner:
                 a = b
         return o, aux
 
-    def _graph_tails(self, B, x, sp, P, tcnt, cnt, n_players, opt_off, opt_action, brows, tail, ov):
+    def _graph_tails(self, B, x, sp, P, tcnt, cnt, n_players, opt_off, opt_action, brows, tail, ov, mem=None):
         """One graph launch of a dense batch of a network with tails / overrides whose rows are at most LONG_T tokens
         (a sparse one: `_graph_tails_sparse`): the copied features, the extended `full` (`token_index_tail`), the tail
         padded to NTp entries and the overrides resolved on the host (`rows.resolve`) padded to NOp (docs/az.md 43.5)
@@ -1256,11 +1355,12 @@ class TokenGraphRunner:
         if NO:
             self._check_ov_host(res, P, tr if NT else None, ts if NT else None, B, NT)
         NTp, NOp = tail_bucket(NT), tail_bucket(NO)
-        o, L = self._layout(Bp, Tp, NTp, NOp)
+        plan = self._mem_plan(mem) if mem is not None else (None, None)
+        o, L = self._layout(Bp, Tp, NTp, NOp, *plan[:2])
         _, _, bo, R0 = self._up_head(0, nb)
         slot, (pin_x, pin_i, pin_out, pin_aux) = self._slot(Bp, R0 + L)
         key = ('d', slot)
-        graph, xs, reg, _, out, aux = self._graph(Bp, Tp, NTp, NOp)
+        graph, xs, reg, _, out, aux = self._graph(Bp, Tp, NTp, NOp, *plan[:2])
         self._copy_rows(x, P, pin_x[:B].numpy())
         I = pin_i.numpy()
         pn = I[R0 + o['n']:R0 + o['n'] + Bp]
@@ -1286,18 +1386,22 @@ class TokenGraphRunner:
             for i, (k, pad) in enumerate((('row', 0), ('act', self.A), ('ref', -1), ('col', 0))):
                 a[i, :NO] = res[k]
                 a[i, NO:] = pad
+        if mem is not None:
+            self._mem_pack(mem, plan, B, Bp, I, (R0 + o['mfull'], R0 + o['mu']))
         with torch.inference_mode(False):
             st, up = self._upload(key, pin_i, R0 + L)
             torch.cuda.current_stream(self.dev).wait_event(up)
             self._dense_rows(xs, pin_x, B)
             reg.copy_(st[R0:R0 + L])
+            if mem is not None:
+                self._mem_gather(graph, mem)
             self._flush_downs(True)
             graph.replay()
             ev = self._stage_down(key, out, aux, B, nb, st[bo:bo + nb], pin_out, pin_aux)
         self.replays += 1
         return (ev, slot, B, n_players, opt_off, opt_action, nb)
 
-    def _graph_tails_sparse(self, B, sp, n_players, opt_off, opt_action, brows, tail, ov):
+    def _graph_tails_sparse(self, B, sp, n_players, opt_off, opt_action, brows, tail, ov, mem=None):
         """`_graph_tails` of a sparse batch, packed off the GIL (`_pack_sparse`, `_pack_tail`; docs/az.md 43.12): the
         same inputs, bit for bit -> `result`'s handle, or None (nothing launched) when a row has more than LONG_T
         tokens."""
@@ -1314,7 +1418,8 @@ class TokenGraphRunner:
         # (the head presence: only for the overrides' checks)
         pres = np.empty(B * self.n_tok, bool) if NO else None
         _, vo, bo, R0 = self._up_head(nnz, nb)
-        o, Lmax = self._layout(Bp, self.t_cap, NTp, NOp)
+        plan = self._mem_plan(mem) if mem is not None else (None, None)
+        o, Lmax = self._layout(Bp, self.t_cap, NTp, NOp, *plan[:2])
         slot, (_, pin_i, pin_out, pin_aux) = self._sslot(Bp, R0 + Lmax)
         I = pin_i.numpy()
         try:
@@ -1330,10 +1435,12 @@ class TokenGraphRunner:
                 tr = np.repeat(np.arange(B, dtype=np.int64), tail.counts()) if NT else None
                 ts = tail.seg.astype(np.int64) if NT else None
                 self._check_ov_host(res, pres.reshape(B, self.n_tok), tr, ts, B, NT)
-            o, L = self._layout(Bp, Tp, NTp, NOp)
-            graph, xs, reg, _, out, aux = self._graph(Bp, Tp, NTp, NOp)
+            o, L = self._layout(Bp, Tp, NTp, NOp, *plan[:2])
+            graph, xs, reg, _, out, aux = self._graph(Bp, Tp, NTp, NOp, *plan[:2])
             if net.tails and NTp:
                 self._pack_tail(tail, NTp, I, (R0 + o['tint'], R0 + o['tval']))
+            if mem is not None:
+                self._mem_pack(mem, plan, B, Bp, I, (R0 + o['mfull'], R0 + o['mu']))
         except Exception:
             self.sfree.append(slot)
             raise
@@ -1353,6 +1460,8 @@ class TokenGraphRunner:
             torch.cuda.current_stream(self.dev).wait_event(up)
             self._scatter(xs, st[:nnz], st[vo:vo + (nnz + 1) // 2].view(torch.float32)[:nnz])
             reg.copy_(st[R0:R0 + L])
+            if mem is not None:
+                self._mem_gather(graph, mem)
             self._flush_downs(True)
             graph.replay()
             ev = self._stage_down(key, out, aux, B, nb, st[bo:bo + nb], pin_out, pin_aux)
@@ -1605,7 +1714,11 @@ class NetEvaluator:
         return self._token_runner()
 
     def _token_runner(self):
-        return TokenGraphRunner(self.model, chunks=self.token_chunks, amp=self.amp, tf32=self.tf32)
+        r = TokenGraphRunner(self.model, chunks=self.token_chunks, amp=self.amp, tf32=self.tf32)
+        # (a memory network's graphs take the memory's keys / values from this evaluator's cache, embedding new tokens
+        # under its eager arithmetic: docs/az.md 88.9)
+        r.memcache, r.mem_ctx = self.memcache, self._fwd_ctx
+        return r
 
     def _fwd_ctx(self):
         """An eager forward's arithmetic: bfloat16 autocast when `amp`, TF32 matmuls when `tf32` (docs/az.md 57)."""
