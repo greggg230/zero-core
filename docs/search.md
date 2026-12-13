@@ -1032,6 +1032,31 @@ samples' other fields bit for bit, no `x` / `aux`; refused after the first resum
 tests/test_farm_torch_worker.py `test_a_driver_without_sample_rows_gives_the_same_records_and_no_rows`. The native
 worker (crates/worker job.rs) still takes dense samples for its records; it could ask for none the same way.
 
+### 2.23 Batches without their tail tokens (`set_batch_tails`), a segment's sparse tokens at once (`TailBuf::tokens_sparse`; a game history's search smoke, 2026-12-13)
+
+**Why.** MTG Zero's EoE layout 7 (its ENGINE.md 286, 287) puts the whole game history in every row as memory tokens:
+~520 tokens a leaf row, ~21k non-zeros, kept sparse in the driver (docs/az.md 88.8). The Python binding still makes
+every batch's tail dense before handing it over (`Batch::densify_tail`, on the thread that drives the search, holding
+the GIL): ~215k floats (~0.86 MB) a row, ~5.5 MB a batch of a 16-game smoke, ~410 GB over its 16 games. Its search
+smoke uses the uniform evaluator, which reads nothing but the option counts: the smoke went from 458-863 s to a
+timeout. And the memo that writes those tokens (its ENGINE.md 287.10) emitted them one `token_sparse` call a token
+from scattered memory.
+
+**What.** `SearchDriver.set_batch_tails(False)` (the binding only; any time): `next_batch` / `poll_batch` leave out
+`t_off`, `t_seg`, `t_slot` and `t_val` and make nothing dense (`LeafBatch.tail` is None). The rows are encoded,
+keyed, cached and recorded as before: the search, the games and the samples are the same. `TailBuf::tokens_sparse(seg,
+slots, ends, cols, vals)`: the tokens of one segment by their non-zeros at once (cumulative `ends`), exactly the
+tokens `token_sparse` makes one by one and checked alike (slots, columns ascending below the width); values all
+non-zero on a sparse segment are copied whole, else each token goes through `token_sparse` (a 0.0 dropped).
+`token_sparse` itself copies a token whose values are all non-zero whole.
+
+**Default.** Batch tails on: never called, nothing changes.
+
+**Tests.** tail.rs `tokens_sparse_is_token_sparse_one_by_one` (dense and sparse segments, a 0.0, an empty token, an
+empty call: the same buffers), `tokens_sparse_checks_the_columns`; Python: tests/test_prefix_rows.py
+`test_batches_without_tails_search_the_same` (`toy_tail_hist` with the uniform evaluator, tails on and off: no tail
+keys, the same samples array for array).
+
 ## 3. MCTS semantics (reference: `zero/mcts.py`)
 
 * **Node** = one decision as the search sees it: decider, legal options (fixed for the node),

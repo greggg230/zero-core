@@ -946,6 +946,8 @@ pub struct PySearchDriver {
     /// The game declares tail segments / pointer overrides (docs/search.md 2.15): the batches, samples and stats
     /// carry their keys.
     rows: RowKinds,
+    /// The network batches carry their rows' tail tokens (`set_batch_tails`; default on).
+    batch_tails: bool,
 }
 
 /// Which variable-length arrays a game's batches and samples carry (docs/search.md 2.15).
@@ -972,7 +974,7 @@ impl PySearchDriver {
         let cfg = driver_cfg(seats, spec, concurrency, seed, record, threads, groups, max_steps, rolling, net, queue_only, move_log, aux, paired, sparse, branch, starts, max_row_tokens)?;
         let d = new_driver(game, cfg).map_err(verr)?;
         let info = d.info();
-        Ok(PySearchDriver { d, nfeat: info.num_features, rows: RowKinds::of(&info) })
+        Ok(PySearchDriver { d, nfeat: info.num_features, rows: RowKinds::of(&info), batch_tails: true })
     }
 
     /// (id, key, kind, arrays) with kind 'nn' | 'ext', or None when every game has finished
@@ -1095,6 +1097,13 @@ impl PySearchDriver {
     /// else of a sample: a game's rows are replayed from its record.
     fn set_sample_rows(&mut self, on: bool) -> PyResult<()> {
         self.d.set_sample_rows(on).map_err(verr)
+    }
+
+    /// The network batches without their rows' tail tokens (`on` False; docs/search.md 2.23): `t_off`, `t_seg`,
+    /// `t_slot` and `t_val` left out, the tokens never made dense - for an evaluator that reads none of them (the
+    /// uniform one: a search smoke). The search, its rows and the samples are the same.
+    fn set_batch_tails(&mut self, on: bool) {
+        self.batch_tails = on;
     }
 
     /// A rolling driver's first game id (`Driver::set_first_gid`): its games are `gid`, `gid + 1`, ... - before the
@@ -1626,8 +1635,11 @@ impl PySearchDriver {
 
     fn to_py(&self, py: Python<'_>, r: Option<Batch>) -> PyResult<Option<PyObject>> {
         let Some(mut b) = r else { return Ok(None) };
-        // (the Python batch format: every tail token's floats dense, docs/az.md 88.6)
-        b.densify_tail();
+        // (the Python batch format: every tail token's floats dense, docs/az.md 88.6 - unless the batches carry no tail)
+        let tails = self.rows.tails && self.batch_tails;
+        if tails {
+            b.densify_tail();
+        }
         let (key, external) = self.d.keys()[b.key as usize].clone();
         let a = PyDict::new(py);
         let n = b.b;
@@ -1650,7 +1662,7 @@ impl PySearchDriver {
         a.set_item("opt_off", b.opt_off.into_pyarray(py))?;
         a.set_item("opt_action", b.opt_action.into_pyarray(py))?;
         a.set_item("extra", b.extra.into_pyarray(py))?;
-        if self.rows.tails {
+        if tails {
             // variable-length rows (docs/search.md 2.15): the rows' tail CSR (B + 1 offsets)
             a.set_item("t_off", b.t_off.into_pyarray(py))?;
             a.set_item("t_seg", b.t_seg.into_pyarray(py))?;

@@ -190,20 +190,28 @@ impl TailBuf {
         assert_eq!(cols.len(), vals.len(), "token_sparse: {} columns, {} values", cols.len(), vals.len());
         let w = s.width;
         let mut last: i32 = -1;
-        for &c in cols {
+        let mut zero = false;
+        for (&c, &x) in cols.iter().zip(vals) {
             if c as i32 <= last || c as usize >= w {
                 panic!("token_sparse ({} {seg}, slot {slot}): columns {cols:?} not strictly ascending below the width {w}", s.name);
             }
             last = c as i32;
+            zero |= x.to_bits() == 0;
         }
         self.seg.push(seg);
         self.slot.push(slot);
         if sparse {
-            for (&c, &x) in cols.iter().zip(vals) {
-                if x.to_bits() != 0 {
-                    self.sp_col.push(c);
-                    self.sp_val.push(x);
+            if zero {
+                for (&c, &x) in cols.iter().zip(vals) {
+                    if x.to_bits() != 0 {
+                        self.sp_col.push(c);
+                        self.sp_val.push(x);
+                    }
                 }
+            } else {
+                // (every value non-zero, as a memoized token's are: copied whole - the same arrays, docs/az.md 88.8)
+                self.sp_col.extend_from_slice(cols);
+                self.sp_val.extend_from_slice(vals);
             }
             self.sp_nz.push(self.sp_col.len() as u32);
         } else {
@@ -213,6 +221,50 @@ impl TailBuf {
                 self.val[off + c as usize] = x;
             }
         }
+    }
+
+    /// Tokens of one segment given by their non-zeros at once: token j is (seg, `slots[j]`) with the floats
+    /// `vals[ends[j - 1]..ends[j]]` at the columns `cols[..]` alike (`ends` cumulative, from 0) - exactly the tokens
+    /// `token_sparse` makes one by one, checked as it checks them. A history's memo emits a row's tokens so (one copy
+    /// of arrays kept contiguous instead of a call a token: docs/az.md 88.8).
+    pub fn tokens_sparse(&mut self, seg: u16, slots: &[u32], ends: &[u32], cols: &[u16], vals: &[f32]) {
+        self.flush();
+        assert!(slots.len() == ends.len() && cols.len() == vals.len() && ends.last().map_or(0, |&e| e as usize) == cols.len(), "tokens_sparse: {} slots, {} ends, {} columns, {} values", slots.len(), ends.len(), cols.len(), vals.len());
+        let (s, sparse) = match slots.first() {
+            Some(&slot) => self.check(seg, slot),
+            None => return,
+        };
+        let (w, head) = (s.width, s.head);
+        let (mut a, mut zero) = (0usize, false);
+        for (&slot, &e) in slots.iter().zip(ends) {
+            let e = e as usize;
+            if (slot as usize) < head || e < a {
+                panic!("tokens_sparse ({} {seg}): slot {slot} inside the segment's {head} head slots, or ends not ascending", s.name);
+            }
+            let mut last: i32 = -1;
+            for (&c, &x) in cols[a..e].iter().zip(&vals[a..e]) {
+                if c as i32 <= last || c as usize >= w {
+                    panic!("tokens_sparse ({} {seg}, slot {slot}): columns {:?} not strictly ascending below the width {w}", s.name, &cols[a..e]);
+                }
+                last = c as i32;
+                zero |= x.to_bits() == 0;
+            }
+            a = e;
+        }
+        if !sparse || zero {
+            let mut a = 0usize;
+            for (&slot, &e) in slots.iter().zip(ends) {
+                self.token_sparse(seg, slot, &cols[a..e as usize], &vals[a..e as usize]);
+                a = e as usize;
+            }
+            return;
+        }
+        self.seg.extend(std::iter::repeat_n(seg, slots.len()));
+        self.slot.extend_from_slice(slots);
+        let base = *self.sp_nz.last().expect("the sparse offsets");
+        self.sp_nz.extend(ends.iter().map(|&e| base + e));
+        self.sp_col.extend_from_slice(cols);
+        self.sp_val.extend_from_slice(vals);
     }
 
     pub fn len(&self) -> usize {
@@ -996,6 +1048,47 @@ mod tests {
         let mut v = Vec::new();
         t.dense_into(&mut v);
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// `tokens_sparse` makes the tokens `token_sparse` makes one by one: sparse and dense segments, a 0.0 dropped
+    /// (the call a token), an empty token, an empty call.
+    #[test]
+    fn tokens_sparse_is_token_sparse_one_by_one() {
+        let toks: [(u16, &[u32], &[u32], &[u16], &[f32]); 4] = [
+            (2, &[0, 1, 4], &[2, 2, 5], &[1, 4, 0, 2, 3], &[1.0, -0.0, 2.0, 3.0, 4.0]),
+            (4, &[3], &[1], &[2], &[0.0]),
+            (0, &[2, 3], &[1, 3], &[1, 0, 2], &[5.0, 6.0, 7.0]),
+            (2, &[], &[], &[], &[]),
+        ];
+        let one = |t: &mut TailBuf| {
+            for (seg, slots, ends, cols, vals) in toks {
+                let mut a = 0;
+                for (&slot, &e) in slots.iter().zip(ends) {
+                    t.token_sparse(seg, slot, &cols[a..e as usize], &vals[a..e as usize]);
+                    a = e as usize;
+                }
+            }
+        };
+        let bulk = |t: &mut TailBuf| {
+            for (seg, slots, ends, cols, vals) in toks {
+                t.tokens_sparse(seg, slots, ends, cols, vals);
+            }
+        };
+        let ((d1, s1), (d2, s2)) = (both(one), both(bulk));
+        for (x, y) in [(&d1, &d2), (&s1, &s2)] {
+            assert_eq!((x.seg(), x.slot()), (y.seg(), y.slot()));
+            assert_eq!(dense(x), dense(y));
+            assert_eq!(x.sparse_nz(), y.sparse_nz());
+            assert_eq!(x.sparse_col(), y.sparse_col());
+            assert_eq!(x.sparse_val().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), y.sparse_val().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+        assert_eq!(dense(&s2), dense(&d1));
+    }
+
+    #[test]
+    #[should_panic(expected = "not strictly ascending")]
+    fn tokens_sparse_checks_the_columns() {
+        TailBuf::with_sparse(&SP, &[2, 4]).tokens_sparse(2, &[0, 1], &[1, 3], &[1, 3, 3], &[1.0, 2.0, 3.0]);
     }
 
     #[test]

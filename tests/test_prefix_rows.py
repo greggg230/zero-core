@@ -419,3 +419,32 @@ def test_mutable_segment_runs_and_canonical_cuts():
     dense = torch.zeros((len(m['row']), 4)).index_put_((m['nz_tok'], m['nz_col']), m['nz_val'])
     row, seg, slot, val = full.padded()
     assert np.array_equal(dense.numpy().view(np.uint32), val.view(np.uint32))
+
+
+def test_batches_without_tails_search_the_same():
+    """`set_batch_tails(False)` (docs/search.md 2.23): the batches leave the tail tokens out - nothing is made dense -
+    and a search whose evaluator reads none of them (the uniform one) plays and records the same."""
+    from zero.infer import UniformEvaluator
+
+    def run(tails):
+        seat = G.nn_seat(sims=10, selfplay=True, temp_moves=40)
+        d = G.Driver(GAME, [[seat, seat]] * 4, spec={'items0': 5, 'max_moves': 40}, concurrency=4, seed=7, record=True)
+        if not tails:
+            d.set_batch_tails(False)
+        ev, parts, keys = UniformEvaluator(), [], set()
+        while True:
+            b = d.next_batch()
+            if b is None:
+                break
+            keys |= set(b.a)
+            assert (b.tail is None) == (not tails)
+            d.submit(b.id, *ev(b))
+            parts.append(d.take_samples())
+        parts.append(d.take_samples())
+        return protocol.concat_samples(parts), keys
+
+    (a, ka), (b, kb) = run(True), run(False)
+    assert {'t_off', 't_seg', 't_slot', 't_val'} <= ka and not {'t_off', 't_seg', 't_slot', 't_val'} & kb
+    assert sorted(a) == sorted(b)
+    for k in a:
+        assert np.array_equal(np.asarray(a[k]), np.asarray(b[k])), k
