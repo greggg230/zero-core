@@ -10905,7 +10905,7 @@ the tail CSR, split in the graph) is refused by the worker and the parity feeder
   answers), its fast fp16 copy failed; the toy *without* memory fails the same way in the fixed graph and answers wrongly
   in the static one (0.45 on the priors) when run without CUDA graphs - not a farm path, so left as it is (byte-identical
   rule). After, on the toy (sizes 1, 7, 64; 64-row chunks against torch): default, fast, fast-matmul, fast-fixed and
-  static pass in fp32 (<= 5e-7 against the CPU) and fp16 (copies by the farm's converter). eoe4's iteration 0 (the
+  static pass in fp32 (<= 8e-7 against torch) and fp16 (<= 2.5e-3; copies by the farm's converter). eoe4's iteration 0 (the
   worker of release 0f1acbbd, its CUDA pack, `probe-providers --reps 2`): `fixed` PASS (max abs 1.3e-6, deterministic),
   `fixed-fp16` PASS (3.0e-3), `gpu=fp16` and `fast` PASS as before. *Tests:*
   `test_batch_sizes_read_without_an_alias` (structural, CPU: no alias reads a Shape's output in any memory graph; size
