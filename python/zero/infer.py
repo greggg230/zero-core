@@ -69,6 +69,7 @@ Glass Road JS bot (~0.1 s per decision): 12.4 -> 3.75 min.
 """
 import contextlib
 import copy
+import functools
 import os
 import threading
 import time
@@ -943,16 +944,18 @@ class TokenGraphRunner:
                 full.zero_()
                 ntok.fill_(1)
                 self._pad_inputs(tail, ov)
+                # (`_run`'s arguments: `mem` only for a memory network's graph)
+                args = (x, n, full, ntok, tail, ov) + (() if mem is None else (mem,))
                 with _capture_ctx(self.tf32):
                     side = new_stream(self.dev)
                     side.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(side):
                         for _ in range(2):           # warm-up (cuBLAS, the attention kernels)
-                            self._run(x, n, full, ntok, tail, ov, mem)
+                            self._run(*args)
                     torch.cuda.current_stream().wait_stream(side)
                     graph = torch.cuda.CUDAGraph()
                     with capturing(graph, self.pool, self.dev):
-                        out, aux = self._run(x, n, full, ntok, tail, ov, mem)
+                        out, aux = self._run(*args)
             if mem is not None:
                 self.gmem[graph] = (mem['kv'], mu)
             g = self.graphs[key] = (graph, x, reg, o, out, aux)
@@ -1600,6 +1603,18 @@ def _say(msg):
     print(f'zero.infer: {msg}', file=sys.stderr, flush=True)
 
 
+def _fwd_ctx(amp, tf32):
+    """`NetEvaluator._fwd_ctx`'s context of the arithmetic `amp` / `tf32`."""
+    ac = torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp)
+    if not tf32:
+        return ac
+    from .precision import matmul_tf32
+    st = contextlib.ExitStack()
+    st.enter_context(matmul_tf32(True))
+    st.enter_context(ac)
+    return st
+
+
 def use_amp(model, device):
     """bfloat16 autocast for a conv network (`net.GridNet`) on CUDA (~1.6-2.6x the leaves/s of
     float32 at batches 512-1024); the MLP keeps float32 (faster as is)."""
@@ -1776,19 +1791,14 @@ class NetEvaluator:
         r = TokenGraphRunner(self.model, chunks=self.token_chunks, amp=self.amp, tf32=self.tf32)
         # (a memory network's graphs take the memory's keys / values from this evaluator's cache, embedding new tokens
         # under its eager arithmetic: docs/az.md 88.7)
-        r.memcache, r.mem_ctx = self.memcache, self._fwd_ctx
+        # (not the bound `_fwd_ctx`: a runner holding its evaluator is a reference cycle, and a dropped evaluator's CUDA
+        # buffers would then be freed by the cyclic collector at any moment - inside another thread's graph capture too)
+        r.memcache, r.mem_ctx = self.memcache, functools.partial(_fwd_ctx, self.amp, self.tf32)
         return r
 
     def _fwd_ctx(self):
         """An eager forward's arithmetic: bfloat16 autocast when `amp`, TF32 matmuls when `tf32` (docs/az.md 57)."""
-        ac = torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.amp)
-        if not self.tf32:
-            return ac
-        from .precision import matmul_tf32
-        st = contextlib.ExitStack()
-        st.enter_context(matmul_tf32(True))
-        st.enter_context(ac)
-        return st
+        return _fwd_ctx(self.amp, self.tf32)
 
     def set_weights(self, state_dict):
         """New weights in place. The auxiliary head's (training only, `net.add_aux`) are optional both
