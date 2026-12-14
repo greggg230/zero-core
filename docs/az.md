@@ -11055,3 +11055,41 @@ non-zeros (no scan) and `mn_val` for misses only. Exact: every batch densified, 
 the same (tail.rs; driver/tests/prefix.rs `sparse_batches_are_the_dense_batches` against `toy_tail`'s
 `TailHistDenseGame`; session.rs; tests/memcache.rs bit for bit on four graphs). Games without sparse segments: every
 path as before. Measured (EoE, the farm worker): driver search ~52 -> ~38 s and feed ~23 -> ~16 s a 16-game window.
+
+### 88.9 The driver's memory index: batches carry memory tokens as entry ids (opt-in ZERO_MEM_INDEX=1, 2026-12-13)
+
+**Why.** A trainer's local self-play of a memory network (mtg-zero's EoE run 4: 1,152 games at once, batches of 384
+rows of ~250 history tokens) spent ~83% of its time in `MemoryKVCache.prepare` (sampled on the live run): every batch
+made ~100k tokens of ~400 floats dense at the Python boundary (88.8), then hashed and compared them in numpy. Worse, the
+default 256 MB budget held about one batch's tokens, so the cache emptied at every batch (hit rate ~40%: duplicates
+within a batch only). ~443 ms a batch, ~390 games/h on a GPU that plays ~1,300 games/h through the farm worker.
+
+**What.** `<package>._engine.MemIndex(budget_mb, row_bytes)` (zero_py `memindex.rs`): the farm worker's exact content
+keys (88.6: segment, slot, the non-zero floats by column, built from a sparse token's non-zeros without a scan, every
+hit compared in full) mapped to entry ids. `SearchDriver.set_memory_index(key, index, segs)`: that key's batches carry
+each memory token as an id (`m_off`, `m_ent`), the tokens the evaluator does not hold yet once each, dense, grouped by
+segment (`mn_ent`, `mn_seg`, `mn_slot`, `mn_val`), the index's `m_epoch` and `m_ix`; `t_*` hold the trunk's tail
+tokens only. `protocol.LeafBatch.tail` hangs them on the `rows.Tail` (`mi`; such a tail refuses `take` / `select` /
+`concat`: it lacks its memory). `MemoryKVCache.memory_index(model)` makes the index (budget `ZERO_MEM_INDEX_MB`,
+default 2048: entry words + a pool row each); `prepare` of such a tail embeds the carried tokens (the graphs' embed,
+88.7, or `memory_kv_groups`), writes them into a pool by id and `commit`s them; the rows are the pool's rows by id, the
+same `(trunk, {'kv', 'full'})` as before. An entry is pending until committed: a later batch meeting it carries its
+floats again (same id), so a batch never refers to an unwritten row. Past the budget the index starts a new epoch
+before a batch (every token new); `clear` (new weights) too; the cache makes a new pool for a new epoch and refuses a
+batch of an older one.
+
+**Off by default.** `infer.drive` attaches the index only with env `ZERO_MEM_INDEX=1`, for each evaluator with a
+memory cache and a memory network (the others' keys detached). Without it every batch and answer is as before.
+
+**Exact.** The answers are bit for bit those of the hashed cache and of no cache (a token's keys / values are its own;
+which call embeds it only moves float rounding, here not at all): `tests/test_memkv.py::
+test_memory_index_answers_as_without_a_cache` (growing histories, rows without memory and with memory only, a budget
+that starts a new epoch every batch, new weights, an older epoch's batch refused). Checked on mtg-zero's EoE (layout 7,
+eoe4 iteration 5): two lock-step self-play drivers (uniform evaluator), one indexed: every row's memory rebuilt from ids
+equals the dense one, bit for bit (600 batches, 2.2M tokens; again with a 2 MB budget and every third commit skipped:
+69 epochs, 48k tokens carried again); NetEvaluator on the CPU and with CUDA graphs: answers identical (max |d| 0.0);
+14 recorded 384-row batches: kv rows identical.
+
+**Measured** (the desktop, CPU, beside a live run): a recorded 384-row EoE batch, the hashed cache with the default
+budget 561 ms (emptied every batch), with 3 GB 238 ms; the indexed `prepare` 21 ms (CPU embed included); the driver's
+batches 7x faster to hand over (no tail made dense: 3.3 s -> 0.5 s over 600 batches of 32 games).

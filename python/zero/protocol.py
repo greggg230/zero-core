@@ -102,7 +102,11 @@ class LeafBatch:
         if not self.tails:
             raise ValueError('LeafBatch.tail: a batch with tail tokens but no tail segments (LeafBatch(tails=...))')
         from .rows import Tail
-        return Tail.from_arrays(self.a, self.tails)
+        t = Tail.from_arrays(self.a, self.tails)
+        if 'm_off' in self.a:
+            # (the memory through the driver's memory index, docs/az.md 88.9: `t_*` hold the trunk's tokens only)
+            t.mi = {k: self.a[k] for k in ('m_off', 'm_ent', 'mn_ent', 'mn_seg', 'mn_slot', 'mn_val', 'm_epoch', 'm_ix')}
+        return t
 
     @property
     def ov(self):

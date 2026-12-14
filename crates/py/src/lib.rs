@@ -31,6 +31,7 @@ use zero_search::record::Replayed;
 use zero_search::tail::TailRow;
 use zero_search::{SearchGame, MAX_SEATS};
 
+mod memindex;
 mod pack;
 
 /// For `engine_module!` (the game crate needs its own `pyo3` dependency too: the PyO3 macros
@@ -90,6 +91,7 @@ pub fn init_module(m: &Bound<'_, PyModule>, games: &'static [GameEntry]) -> PyRe
     m.add_class::<PySearchDriver>()?;
     m.add_class::<PySampleRecords>()?;
     m.add_class::<PyLookahead>()?;
+    m.add_class::<PyMemIndex>()?;
     m.add_function(wrap_pyfunction!(lookahead_settings, m)?)?;
     m.add_function(wrap_pyfunction!(driver_settings, m)?)?;
     m.add_function(wrap_pyfunction!(game_names, m)?)?;
@@ -948,6 +950,9 @@ pub struct PySearchDriver {
     rows: RowKinds,
     /// The network batches carry their rows' tail tokens (`set_batch_tails`; default on).
     batch_tails: bool,
+    /// Per evaluator key: the memory index its batches go through (`set_memory_index`, docs/az.md 88.9) and its memory
+    /// segments (by segment index).
+    mem_ix: Vec<Option<(std::sync::Arc<std::sync::Mutex<memindex::Index>>, Vec<bool>)>>,
 }
 
 /// Which variable-length arrays a game's batches and samples carry (docs/search.md 2.15).
@@ -974,7 +979,7 @@ impl PySearchDriver {
         let cfg = driver_cfg(seats, spec, concurrency, seed, record, threads, groups, max_steps, rolling, net, queue_only, move_log, aux, paired, sparse, branch, starts, max_row_tokens)?;
         let d = new_driver(game, cfg).map_err(verr)?;
         let info = d.info();
-        Ok(PySearchDriver { d, nfeat: info.num_features, rows: RowKinds::of(&info), batch_tails: true })
+        Ok(PySearchDriver { d, nfeat: info.num_features, rows: RowKinds::of(&info), batch_tails: true, mem_ix: Vec::new() })
     }
 
     /// (id, key, kind, arrays) with kind 'nn' | 'ext', or None when every game has finished
@@ -1104,6 +1109,27 @@ impl PySearchDriver {
     /// uniform one: a search smoke). The search, its rows and the samples are the same.
     fn set_batch_tails(&mut self, on: bool) {
         self.batch_tails = on;
+    }
+
+    /// Key `key`'s network batches through memory index `index` (`MemIndex`; None: off), `segs` the network's memory
+    /// segments (docs/az.md 88.9): each memory token of a batch's tail comes as an entry id (`m_off`, `m_ent`), the
+    /// tokens the evaluator has not written yet once each, dense (`mn_ent`, `mn_seg`, `mn_slot`, `mn_val`, `m_epoch`,
+    /// `m_ix`); `t_*` keep the other tail tokens only.
+    #[pyo3(signature = (key, index, segs))]
+    fn set_memory_index(&mut self, key: &str, index: Option<PyRef<'_, PyMemIndex>>, segs: Vec<u16>) -> PyResult<()> {
+        let keys = self.d.keys();
+        let k = keys.iter().position(|(n, _)| n == key).ok_or_else(|| PyValueError::new_err(format!("set_memory_index: no key {key:?} (keys {:?})", keys.iter().map(|x| &x.0).collect::<Vec<_>>())))?;
+        if self.mem_ix.len() < keys.len() {
+            self.mem_ix.resize_with(keys.len(), || None);
+        }
+        self.mem_ix[k] = index.map(|ix| {
+            let mut m = vec![false; segs.iter().map(|&s| s as usize + 1).max().unwrap_or(0)];
+            for &s in &segs {
+                m[s as usize] = true;
+            }
+            (ix.ix.clone(), m)
+        });
+        Ok(())
     }
 
     /// A rolling driver's first game id (`Driver::set_first_gid`): its games are `gid`, `gid + 1`, ... - before the
@@ -1637,9 +1663,16 @@ impl PySearchDriver {
         let Some(mut b) = r else { return Ok(None) };
         // (the Python batch format: every tail token's floats dense, docs/az.md 88.6 - unless the batches carry no tail)
         let tails = self.rows.tails && self.batch_tails;
-        if tails {
-            b.densify_tail();
-        }
+        let mix = if tails { self.mem_ix.get(b.key as usize).and_then(|x| x.clone()) } else { None };
+        let indexed = match &mix {
+            Some((ix, is_mem)) => Some(index_batch(&b, ix, is_mem)?),
+            None => {
+                if tails {
+                    b.densify_tail();
+                }
+                None
+            }
+        };
         let (key, external) = self.d.keys()[b.key as usize].clone();
         let a = PyDict::new(py);
         let n = b.b;
@@ -1662,7 +1695,21 @@ impl PySearchDriver {
         a.set_item("opt_off", b.opt_off.into_pyarray(py))?;
         a.set_item("opt_action", b.opt_action.into_pyarray(py))?;
         a.set_item("extra", b.extra.into_pyarray(py))?;
-        if tails {
+        if let Some((x, ident)) = indexed {
+            // the memory through the index (docs/az.md 88.9): the trunk's tail tokens dense, the memory by entry
+            a.set_item("t_off", x.t_off.into_pyarray(py))?;
+            a.set_item("t_seg", x.t_seg.into_pyarray(py))?;
+            a.set_item("t_slot", x.t_slot.into_pyarray(py))?;
+            a.set_item("t_val", x.t_val.into_pyarray(py))?;
+            a.set_item("m_off", x.m_off.into_pyarray(py))?;
+            a.set_item("m_ent", x.m_ent.into_pyarray(py))?;
+            a.set_item("mn_ent", x.mn_ent.into_pyarray(py))?;
+            a.set_item("mn_seg", x.mn_seg.into_pyarray(py))?;
+            a.set_item("mn_slot", x.mn_slot.into_pyarray(py))?;
+            a.set_item("mn_val", x.mn_val.into_pyarray(py))?;
+            a.set_item("m_epoch", x.epoch)?;
+            a.set_item("m_ix", ident)?;
+        } else if tails {
             // variable-length rows (docs/search.md 2.15): the rows' tail CSR (B + 1 offsets)
             a.set_item("t_off", b.t_off.into_pyarray(py))?;
             a.set_item("t_seg", b.t_seg.into_pyarray(py))?;
@@ -1675,6 +1722,132 @@ impl PySearchDriver {
             a.set_item("ov_tok", b.ov_tok.into_pyarray(py))?;
         }
         Ok(Some((b.id, key, "nn", a).into_pyobject(py)?.into_any().unbind()))
+    }
+}
+
+/// A batch's tail through a memory index (`memindex::Index::index_tail`; its sparse tokens read as they are) -> (the
+/// indexed tail, the index's ident).
+fn index_batch(b: &Batch, ix: &std::sync::Mutex<memindex::Index>, is_mem: &[bool]) -> PyResult<(memindex::Indexed, u64)> {
+    let width = |s: u16| b.t_segs.iter().find(|t| t.seg == s).map_or(0, |t| t.width);
+    // each dense token's first float in t_val (a sparse token has none there)
+    let nt = b.t_seg.len();
+    let mut voff = vec![0usize; nt];
+    let mut vo = 0usize;
+    for r in 0..b.b {
+        for j in b.t_off[r] as usize..b.t_off[r + 1] as usize {
+            if b.sparse_tok(r, j).is_none() {
+                voff[j] = vo;
+                vo += width(b.t_seg[j]);
+            }
+        }
+    }
+    if vo != b.t_val.len() {
+        return Err(PyRuntimeError::new_err(format!("memory index: the batch's dense tail floats {} != {vo}", b.t_val.len())));
+    }
+    let tok = |r: usize, j: usize| match b.sparse_tok(r, j) {
+        Some(k) => {
+            let (c, v) = b.sparse_nz(k);
+            memindex::Tok::Sparse(c, v)
+        }
+        None => memindex::Tok::Dense(&b.t_val[voff[j]..voff[j] + width(b.t_seg[j])]),
+    };
+    let mut g = ix.lock().map_err(|_| PyRuntimeError::new_err("memory index: poisoned"))?;
+    let out = g.index_tail(b.b, &b.t_off, &b.t_seg, &b.t_slot, tok, width, is_mem);
+    Ok((out, g.ident))
+}
+
+/// The driver's index of memory tokens (docs/az.md 88.9): `MemIndex(budget_mb, row_bytes)` - about `budget_mb` MB of
+/// entries, each counting `row_bytes` more (the evaluator's keys / values row). `zero.memkv.MemoryKVCache` makes one
+/// and gives it to `SearchDriver.set_memory_index`.
+#[pyclass(name = "MemIndex")]
+pub struct PyMemIndex {
+    ix: std::sync::Arc<std::sync::Mutex<memindex::Index>>,
+}
+
+impl PyMemIndex {
+    fn lock(&self) -> PyResult<std::sync::MutexGuard<'_, memindex::Index>> {
+        self.ix.lock().map_err(|_| PyRuntimeError::new_err("memory index: poisoned"))
+    }
+}
+
+#[pymethods]
+impl PyMemIndex {
+    #[new]
+    fn new(budget_mb: f64, row_bytes: usize) -> Self {
+        let budget = (budget_mb.max(0.0) * (1u64 << 20) as f64) as usize;
+        PyMemIndex { ix: std::sync::Arc::new(std::sync::Mutex::new(memindex::Index::new(budget, row_bytes))) }
+    }
+
+    /// Forget every entry (new weights): a new epoch.
+    fn clear(&self) -> PyResult<()> {
+        self.lock()?.clear();
+        Ok(())
+    }
+
+    /// The evaluator wrote the keys / values of entries `ids` of epoch `epoch`.
+    fn commit(&self, epoch: u64, ids: PyReadonlyArray1<'_, i64>) -> PyResult<()> {
+        let ids = ids.as_slice().map_err(|e| PyValueError::new_err(format!("ids: {e}")))?;
+        self.lock()?.commit(epoch, ids).map_err(verr)
+    }
+
+    #[getter]
+    fn ident(&self) -> PyResult<u64> {
+        Ok(self.lock()?.ident)
+    }
+
+    #[getter]
+    fn epoch(&self) -> PyResult<u64> {
+        Ok(self.lock()?.epoch)
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let g = self.lock()?;
+        let d = PyDict::new(py);
+        d.set_item("refs", g.refs)?;
+        d.set_item("hits", g.hits)?;
+        d.set_item("new", g.new)?;
+        d.set_item("reshipped", g.reshipped)?;
+        d.set_item("resets", g.resets)?;
+        d.set_item("clears", g.clears)?;
+        d.set_item("entries", g.entries())?;
+        d.set_item("bytes", g.bytes())?;
+        d.set_item("epoch", g.epoch)?;
+        Ok(d)
+    }
+
+    /// A dense tail (`rows.Tail`'s arrays; `widths` {segment: width}) through the index as a driver's batch goes
+    /// (`segs` the memory segments) -> the batch's keys (`m_*`, `mn_*`, `t_*`): for tests and benchmarks.
+    fn index_tail<'py>(&self, py: Python<'py>, t_off: PyReadonlyArray1<'_, i64>, t_seg: PyReadonlyArray1<'_, u16>, t_slot: PyReadonlyArray1<'_, u32>, t_val: PyReadonlyArray1<'_, f32>, widths: std::collections::HashMap<u16, usize>, segs: Vec<u16>) -> PyResult<Bound<'py, PyDict>> {
+        let (off, seg, slot, val) = (t_off.as_slice()?, t_seg.as_slice()?, t_slot.as_slice()?, t_val.as_slice()?);
+        let width = |s: u16| widths.get(&s).copied().unwrap_or(0);
+        let mut voff = Vec::with_capacity(seg.len() + 1);
+        voff.push(0usize);
+        for &s in seg {
+            voff.push(voff.last().unwrap() + width(s));
+        }
+        if *voff.last().unwrap() != val.len() || off.is_empty() || *off.last().unwrap() as usize != seg.len() || slot.len() != seg.len() {
+            return Err(PyValueError::new_err("index_tail: inconsistent tail arrays"));
+        }
+        let mut m = vec![false; segs.iter().map(|&s| s as usize + 1).max().unwrap_or(0)];
+        for &s in &segs {
+            m[s as usize] = true;
+        }
+        let mut g = self.lock()?;
+        let x = g.index_tail(off.len() - 1, off, seg, slot, |_, j| memindex::Tok::Dense(&val[voff[j]..voff[j + 1]]), width, &m);
+        let d = PyDict::new(py);
+        d.set_item("t_off", x.t_off.into_pyarray(py))?;
+        d.set_item("t_seg", x.t_seg.into_pyarray(py))?;
+        d.set_item("t_slot", x.t_slot.into_pyarray(py))?;
+        d.set_item("t_val", x.t_val.into_pyarray(py))?;
+        d.set_item("m_off", x.m_off.into_pyarray(py))?;
+        d.set_item("m_ent", x.m_ent.into_pyarray(py))?;
+        d.set_item("mn_ent", x.mn_ent.into_pyarray(py))?;
+        d.set_item("mn_seg", x.mn_seg.into_pyarray(py))?;
+        d.set_item("mn_slot", x.mn_slot.into_pyarray(py))?;
+        d.set_item("mn_val", x.mn_val.into_pyarray(py))?;
+        d.set_item("m_epoch", x.epoch)?;
+        d.set_item("m_ix", g.ident)?;
+        Ok(d)
     }
 }
 

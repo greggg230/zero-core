@@ -2145,6 +2145,7 @@ class UniformEvaluator:
 def drive(driver, evaluators, externals=None, check=None, on_batch=None, ext_threads=16):
     """Run `driver` until next_batch() returns None. -> number of batches."""
     externals = externals or {}
+    _attach_memory_index(driver, evaluators)
     if externals and hasattr(driver, 'poll_batch'):
         return _drive_async(driver, evaluators, externals, check, on_batch, ext_threads)
     inflight = int(os.environ.get('ZERO_INFLIGHT', '2'))
@@ -2166,6 +2167,21 @@ def drive(driver, evaluators, externals=None, check=None, on_batch=None, ext_thr
             on_batch(lb)
         if check is not None:
             check()
+
+
+def _attach_memory_index(driver, evaluators):
+    """ZERO_MEM_INDEX=1 (docs/az.md 88.9): each evaluator with a memory cache and a memory network gets its batches'
+    memory through the driver's memory index (`memkv.MemoryKVCache.memory_index`) - entry ids, not floats."""
+    from .memkv import INDEX_ENV
+    if os.environ.get(INDEX_ENV, '0') != '1' or not hasattr(driver, 'set_memory_index'):
+        return
+    for key, ev in evaluators.items():
+        c, net = getattr(ev, 'memcache', None), getattr(ev, 'model', None)
+        mem = getattr(net, 'mem', None)
+        if c is not None and mem:
+            driver.set_memory_index(key, c.memory_index(net), [int(s) for s in mem])
+        else:
+            driver.set_memory_index(key, None, [])
 
 
 def _drive_pipelined(driver, evaluators, check, on_batch, inflight):

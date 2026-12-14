@@ -258,3 +258,54 @@ def test_sparse_memory_embedding_per_segment(layout):
     for n in out[0][1]:
         assert (out[0][1][n] - out[1][1][n]).abs().max() < 1e-4 * (1 + out[1][1][n].abs().max()), n
 
+
+
+def indexed(ev, tail, mem):
+    """`tail` through the evaluator's memory index as a driver's batch would come (docs/az.md 88.9)."""
+    ix = ev.memcache.memory_index(ev.model)
+    w = {int(s): int(v[0] if isinstance(v, tuple) else v) for s, v in tail.widths.items()}
+    a = ix.index_tail(tail.off, tail.seg, tail.slot, np.asarray(tail.val, np.float32), w, [int(s) for s in mem])
+    t = RW.Tail(a['t_off'], a['t_seg'], a['t_slot'], a['t_val'], tail._src())
+    t.mi = {k: a[k] for k in ('m_off', 'm_ent', 'mn_ent', 'mn_seg', 'mn_slot', 'mn_val', 'm_epoch', 'm_ix')}
+    return t
+
+
+@pytest.mark.parametrize('budget_mb', [256.0, 1e-4])
+def test_memory_index_answers_as_without_a_cache(monkeypatch, budget_mb):
+    """The driver's memory index (docs/az.md 88.9): batches whose memory comes as entry ids answer as an evaluator
+    without a cache - growing histories, rows without memory, rows with memory alone, a budget that starts a new
+    epoch at every batch, new weights (a new epoch) - and a tail that holds no memory refuses `take` / `select`."""
+    monkeypatch.setenv('ZERO_MEM_INDEX_MB', str(budget_mb))
+    net = mem_net()
+    ev, ref = NetEvaluator(net, 'cpu'), NetEvaluator(net, 'cpu', memory_cache_mb=0)
+    hs = histories(9, 7, 4)
+    for s in range(4):
+        for B, rows in ((9, range(9)), (2, [0, 0])):
+            d = toy_batch(B, seed=20 + s + 7 * B)
+            args = batch(d, [hs[s][b] for b in rows])
+            same(ev.evaluate(*args[:4], tail=indexed(ev, args[4], net.mem), ov=args[5]),
+                 ref.evaluate(*args[:4], tail=args[4], ov=args[5]))
+    st = ev.memcache.stats()
+    assert st['indexed'] and st['calls'] == 8
+    if budget_mb > 1:
+        assert st['hits'] > st['tokens'] // 3 and st['resets'] == 0
+    else:
+        assert st['resets'] >= 7
+    # new weights: the index starts a new epoch, the answers the new network's
+    net2 = mem_net(seed=9)
+    ev.set_weights(net2.state_dict())
+    ref2 = NetEvaluator(net2, 'cpu', memory_cache_mb=0)
+    d = toy_batch(6, seed=90, p_tail=0.0, p_mark=0.0, p_gen=0.0)
+    args = batch(d, hs[3][:6])
+    t = indexed(ev, args[4], net.mem)
+    same(ev.evaluate(*args[:4], tail=t, ov=args[5]), ref2.evaluate(*args[:4], tail=args[4], ov=args[5]))
+    assert ev.memcache.stats()['clears'] == 1
+    with pytest.raises(ValueError, match='memory index'):
+        t.take(np.arange(2))
+    # a batch of an older epoch (made before new weights) is refused, not answered from rows that are gone
+    old = indexed(ev, args[4], net.mem)
+    ev.set_weights(net.state_dict())
+    newer = indexed(ev, args[4], net.mem)
+    ev.evaluate(*args[:4], tail=newer, ov=args[5])
+    with pytest.raises(RuntimeError, match='epoch'):
+        ev.evaluate(*args[:4], tail=old, ov=args[5])

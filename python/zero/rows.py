@@ -90,9 +90,12 @@ def _width_heads(widths):
 
 class Tail:
     """The tail tokens of N rows (module docstring)."""
-    __slots__ = ('off', 'seg', 'slot', 'val', 'widths', 'heads', '_vo')
+    __slots__ = ('off', 'seg', 'slot', 'val', 'widths', 'heads', '_vo', 'mi')
 
     def __init__(self, off, seg, slot, val, widths):
+        # a driver batch's memory through its memory index (docs/az.md 88.9; `protocol.LeafBatch.tail`): the arrays
+        # `m_*` / `mn_*` beside the trunk's tokens here, which hold no memory token. None: every token is here.
+        self.mi = None
         self.off = np.asarray(off, np.int64)
         self.seg = np.asarray(seg, np.uint16)
         self.slot = np.asarray(slot, np.uint32)
@@ -158,6 +161,7 @@ class Tail:
 
     def take(self, rows):
         """Rows `rows` (int array, any order, repeats allowed) as a new Tail."""
+        self._whole('take')
         rows = np.asarray(rows, np.int64)
         lo, hi = self.off[rows], self.off[rows + 1]
         lens = hi - lo
@@ -177,6 +181,8 @@ class Tail:
             return PTail.concat(parts)
         if any(isinstance(p, STail) for p in parts):
             return STail.concat(parts)
+        for p in parts:
+            p._whole('concat')
         w0 = parts[0].widths
         if any(p.widths != w0 for p in parts):
             raise ValueError('Tail.concat: parts of different tail segments')
@@ -206,8 +212,14 @@ class Tail:
         """This tail as a sample dict's keys (`t_off`, `t_seg`, `t_slot`, `t_val`)."""
         return {'t_off': self.off, 't_seg': self.seg, 't_slot': self.slot, 't_val': self.val}
 
+    def _whole(self, what):
+        if getattr(self, 'mi', None) is not None:
+            raise ValueError(f'Tail.{what}: a tail whose memory comes through a memory index (docs/az.md 88.9): only '
+                             f'memkv.MemoryKVCache.prepare reads it')
+
     def select(self, keep):
         """The tokens where `keep` (bool [NT]) of the same rows, in order, as a new Tail."""
+        self._whole('select')
         keep = np.asarray(keep, bool)
         row = np.repeat(np.arange(self.N), self.counts())
         cnt = np.bincount(row[keep], minlength=self.N)

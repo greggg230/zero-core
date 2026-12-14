@@ -13,6 +13,7 @@ token that matches neither the stored one nor its batch twin is embedded apart, 
 of other tokens: the products' blocking). Bounded by bytes: past the budget the cache is emptied (a generation);
 eviction costs only recompute. The keys / values are those of the weights at insertion: `clear` on new weights
 (NetEvaluator does)."""
+import os
 import threading
 
 import numpy as np
@@ -23,6 +24,9 @@ _MEMO_HEAD = 4                 # a run remembered by its first tokens (their has
 _MEMO_RUNS = 64                # runs remembered (a few per concurrent game and seat)
 _MAX_RUNS = 4                  # a block's hits compared by slices up to this many runs, else by a gather
 _ENTRY_OVERHEAD = 160          # per cached token: the dict's entry and key (an int), the index arrays
+INDEX_ENV = 'ZERO_MEM_INDEX'   # '1': drivers' batches through a memory index (docs/az.md 88.9; `infer.drive`)
+INDEX_MB_ENV = 'ZERO_MEM_INDEX_MB'
+INDEX_DEFAULT_MB = 2048        # the index's entries and the pool's rows (a run's local self-play: ~600k tokens)
 
 
 def _mix(x):
@@ -74,6 +78,11 @@ class MemoryKVCache:
         self.lock = threading.Lock()
         self.hits = self.misses = self.tokens = self.calls = self.clears = self.collisions = self.in_place = 0
         self.resets = 0                                   # pools made for a new device / width (the first included)
+        # the driver's memory index (docs/az.md 88.9; `memory_index`): its own pool of rows by entry id, its epoch
+        self.rindex = None
+        self.ipool = None
+        self.iepoch = None
+        self.ihits = self.inew = self.icalls = 0
         self._w = np.random.default_rng(0x6D656D6B76).integers(0, 1 << 62, 4096, dtype=np.int64).view(np.uint64) * \
             np.uint64(4) + np.uint64(1)                    # (odd weights: each column's bits mixed in)
         self._reset(None)
@@ -96,6 +105,21 @@ class MemoryKVCache:
         """Forget every token (new weights)."""
         with self.lock:
             self._reset(None)
+            if self.rindex is not None:
+                self.rindex.clear()                       # (a new epoch: the next batch's tokens all new)
+            self.ipool = None
+            self.iepoch = None
+
+    def memory_index(self, model):
+        """The driver-side index of `model`'s memory tokens this cache serves (docs/az.md 88.9: `<package>._engine.
+        MemIndex`, made once; budget ZERO_MEM_INDEX_MB, default INDEX_DEFAULT_MB) - for
+        `SearchDriver.set_memory_index`."""
+        with self.lock:
+            if self.rindex is None:
+                from .games import engine
+                mb = float(os.environ.get(INDEX_MB_ENV, '') or INDEX_DEFAULT_MB)
+                self.rindex = engine().MemIndex(mb, 2 * int(model.mem_dim) * 4)
+            return self.rindex
 
     def nbytes(self):
         pool = 0 if self.pool is None else self.pool.element_size() * self.pool.nelement()
@@ -103,6 +127,9 @@ class MemoryKVCache:
                    + _ENTRY_OVERHEAD * (self.n - 1) + self.memo_bytes)
 
     def stats(self):
+        if self.rindex is not None:
+            return dict(self.rindex.stats(), calls=self.icalls, tokens=self.ihits + self.inew, hits=self.ihits,
+                        misses=self.inew, hit_rate=self.ihits / max(1, self.ihits + self.inew), indexed=True)
         return {'calls': self.calls, 'tokens': self.tokens, 'hits': self.hits, 'misses': self.misses,
                 'collisions': self.collisions, 'clears': self.clears, 'in_place': self.in_place, 'resets': self.resets, 'entries': self.n - 1, 'bytes': self.nbytes(),
                 'hit_rate': self.hits / max(1, self.tokens)}
@@ -170,7 +197,68 @@ class MemoryKVCache:
         with self.lock, torch.inference_mode():
             return self._prepare(model, tail, device, host_full, embed)
 
+    def _prepare_indexed(self, model, tail, device, host_full, embed):
+        """`prepare` of a batch whose memory came through this cache's memory index (docs/az.md 88.9): the rows by
+        entry id from the index's pool, the tokens it carries embedded and written there (then committed)."""
+        mi = tail.mi
+        if self.rindex is None or int(mi['m_ix']) != self.rindex.ident:
+            raise RuntimeError('MemoryKVCache: a batch indexed by another memory index (docs/az.md 88.9)')
+        epoch = int(mi['m_epoch'])
+        dev = _device(device)
+        dm2 = 2 * model.mem_dim
+        if self.ipool is None or self.ipool.device != dev or self.ipool.shape[1] != dm2 or self.iepoch != epoch:
+            if self.iepoch is not None and epoch < self.iepoch:
+                raise RuntimeError(f'MemoryKVCache: a batch of memory index epoch {epoch} after epoch {self.iepoch} '
+                                   f'(its rows are gone)')
+            self.ipool = torch.zeros(1024, dm2, dtype=torch.float32, device=dev)     # (row 0: the null row)
+            self.iepoch = epoch
+            self.resets += 1
+        B = tail.N
+        m_off = np.asarray(mi['m_off'], np.int64)
+        m_ent = np.asarray(mi['m_ent'], np.int64)
+        mn_ent = np.asarray(mi['mn_ent'], np.int64)
+        NM, NN = len(m_ent), len(mn_ent)
+        need = 1 + max(int(m_ent.max(initial=0)), int(mn_ent.max(initial=0)))
+        if need > self.ipool.shape[0]:
+            p = self.ipool.new_zeros(max(need, 2 * self.ipool.shape[0]), dm2)
+            p[:self.ipool.shape[0]] = self.ipool
+            self.ipool = p
+        if NN:
+            # the carried tokens, grouped by segment (`TokenNet.memory_kv_groups`; the index sends them so)
+            sg = np.asarray(mi['mn_seg'], np.int64)
+            sl = np.asarray(mi['mn_slot'], np.int64)
+            val = np.asarray(mi['mn_val'], np.float32)
+            cut = np.flatnonzero(sg[1:] != sg[:-1]) + 1
+            groups, v0 = [], 0
+            for a, b in zip([0] + cut.tolist(), cut.tolist() + [NN]):
+                s = int(sg[a])
+                w = int(model.segs[s]['width'])
+                groups.append((s, np.ascontiguousarray(sl[a:b]), val[v0:v0 + (b - a) * w].reshape(b - a, w)))
+                v0 += (b - a) * w
+            if v0 != len(val):
+                raise RuntimeError(f'MemoryKVCache: the index carried {len(val)} floats for tokens of {v0}')
+            if embed is not None:
+                kv = embed(groups).float()
+            else:
+                kv = model.memory_kv_groups([(s, _up(a, device), _up(v, device)) for s, a, v in groups]).float()
+            self.ipool[_up(mn_ent, self.ipool.device)] = kv
+            self.rindex.commit(epoch, mn_ent)
+        self.icalls += 1
+        self.inew += NN
+        self.ihits += NM - NN
+        cnt = np.diff(m_off)
+        M = int(cnt.max(initial=0))
+        row = np.repeat(np.arange(B), cnt)
+        pos = np.arange(NM) - m_off[:-1][row]
+        full = np.full((B, M), -1, np.int64)
+        full[row, pos] = m_ent
+        from .rows import Tail
+        trunk = None if (NM and not tail.NT) else Tail(tail.off, tail.seg, tail.slot, tail.val, tail._src())
+        return trunk, {'kv': self.ipool, 'full': full if host_full else _up(full, device)}
+
     def _prepare(self, model, tail, device, host_full=False, embed=None):
+        if getattr(tail, 'mi', None) is not None:
+            return self._prepare_indexed(model, tail, device, host_full, embed)
         B = tail.N
         segs = tail.seg
         lut = np.zeros(max(int(segs.max(initial=0)), max(model.mem)) + 1, bool)
