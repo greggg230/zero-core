@@ -189,6 +189,11 @@ class GamePackage:
                     (`sha256:<hex>`) instead of a path - and those files, shipped in each gen's reference set. It
                     must be exact: the farm spec plays the very same games given the same bytes. Default none: the
                     spec as it is, no assets
+    league_specs    game -> fn(run, spec JSON, seat) -> spec JSON or None, or 'module:attr' (docs/az.md 14.8): the spec
+                    of the league's self-play games (14) whose learner - the current network, the one recorded - sits
+                    in `seat`, made of the phase's spec; None: the phase's. So a game can give the learner and its
+                    opponent different setups while the seats alternate. Rolling self-play on this machine only. Default
+                    none: every game the phase's spec
     """
 
     def __init__(self, name, title, root, engine=None, run_module=None, game='toy', specs=None,
@@ -198,7 +203,7 @@ class GamePackage:
                  replay_aux=None, readers=None, remote_eval_files=None, settings=None, selfplay_specs=None,
                  remote_eval_inputs=None, evals_every=None, companion=None, on_fork=None, engine_paths=None,
                  setting_classes=None, h2h_backend=None, farm_build=None, game_aliases=None, row_selectors=None,
-                 id_games=None, spec_assets=None):
+                 id_games=None, spec_assets=None, league_specs=None):
         self.name = name
         self.title = title
         self.root = os.path.abspath(root)
@@ -233,6 +238,7 @@ class GamePackage:
                                      f'inside the mirror')
         self.settings = dict(settings or {})
         self.selfplay_specs = dict(selfplay_specs or {})
+        self.league_specs = dict(league_specs or {})
         self.remote_eval_inputs = dict(remote_eval_inputs or {})
         self.evals_every = dict(evals_every or {})
         self.companion = companion
@@ -347,6 +353,13 @@ class GamePackage:
         f = self.selfplay_specs.get(game)
         if isinstance(f, str):
             f = self.selfplay_specs[game] = resolve(f)
+        return f
+
+    def league_spec_fn(self, game):
+        """`game`'s hook fn(run, spec JSON, learner's seat) -> spec JSON or None (`league_specs`, docs/az.md 14.8), or None."""
+        f = self.league_specs.get(game)
+        if isinstance(f, str):
+            f = self.league_specs[game] = resolve(f)
         return f
 
     def spec_assets_fn(self, game):

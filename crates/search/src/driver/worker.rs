@@ -466,10 +466,13 @@ fn init_slot<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, n_: &m
     let cfg = &sh.cfg;
     let setup = slot.setup.take();
     let spec_now = lock(&sh.spec).clone();
-    let mut spec = setup.as_ref().map_or(&*spec_now, |s| &s.spec);
+    // (the specs per seat-table row, docs/search.md 2.24: empty unless `set_row_specs`)
+    let rows = lock(&sh.row_specs).clone();
+    let row = (!rows.is_empty()).then(|| &rows[gid as usize % rows.len()]);
+    let mut spec = setup.as_ref().map_or_else(|| row.map_or(&*spec_now, |r| &r.0), |s| &s.spec);
     let stream = if cfg.paired { gid / 2 } else { gid };
     // (the spec's JSON, for a dropped game's failure record: docs/search.md 2.18)
-    slot.spec_json = setup.as_ref().map_or_else(|| lock(&sh.spec_json).clone(), |s| s.json.clone());
+    slot.spec_json = setup.as_ref().map_or_else(|| row.map_or_else(|| lock(&sh.spec_json).clone(), |r| r.1.clone()), |s| s.json.clone());
     // archive starts (docs/search.md 2.11): the game's own start stream, never `base`
     slot.start_ix = None;
     if let Some(sc) = &cfg.starts {

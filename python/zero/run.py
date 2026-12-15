@@ -29,7 +29,9 @@ network trained in the same run (<run>/resolver/); --resolver-cfg holds its sett
 
 --selfplay-league 0.25: a quarter of the self-play games put a past checkpoint of the run (the pool
 --selfplay-league-pool, raw offsets back) in one seat; only the current network's decisions are
-recorded (zero/league.py, docs/az.md 14).
+recorded (zero/league.py, docs/az.md 14). --selfplay-league 1.0 --selfplay-league-fixed <a frozen
+checkpoint>: every self-play game against that fixed opponent instead (copied into the run's league/,
+its sha256 recorded): a best-response run (docs/az.md 14.7).
 
 --aux-<name>-w 0.5: an auxiliary training target of the game (the game package's `aux`, e.g. MTG Zero's
 `belief`, the opponent's hand): self-play records it with every sample, the network gets an auxiliary
@@ -488,8 +490,13 @@ DEFAULTS = dict(
     # before); the pool it is picked from (raw iteration offsets back from the network that
     # self-plays, those that exist, or 'all'), past checkpoints per iteration (one evaluator key
     # each) and how they are picked ('uniform' | 'pfsp': weighted by how often each still beats the
-    # current network). Only the current network's decisions become samples. Single-game runs only
+    # current network). Only the current network's decisions become samples. Single-game runs only.
+    # selfplay_league_fixed: FIXED opponents instead of the pool - frozen checkpoints ('path' or
+    # 'label=path', comma-separated; '' = off: the pool), each copied once into <run>/league/<label>.pt
+    # with its sha256 recorded (league/fixed.json; another file under a recorded label is refused), the
+    # slots playing those copies (docs/az.md 14.7: a best-response run, selfplay_league 1.0)
     selfplay_league=0.0, selfplay_league_pool=L.DEFAULT_POOL, selfplay_league_slots=1, selfplay_league_pick='uniform',
+    selfplay_league_fixed='',
 )
 
 PRESETS = {
@@ -707,6 +714,7 @@ class Run:
         self.roll = None                           # rolling driver + its evaluator
         self.roll_ev = None
         self.roll_spec = None                      # the rolling driver's spec (selfplay_specs, docs/az.md 40)
+        self.roll_rows = None                      # ... its specs per seat-table row (league_specs, docs/az.md 14.8)
         self.wcache = None                         # zero.data.WindowCache with window_cache
         # the self-play league (zero/league.py): None when selfplay_league is 0 (nothing changes)
         self.league = L.League(self) if L.enabled(cfg) else None
@@ -889,6 +897,36 @@ class Run:
         out['records'] = r = gr.close(it, accepted)
         self.log(f'iter {it} game records: {r["games"]} games, {r["bytes"] / 1e6:.2f} MB, {r["seconds"]:.2f}s')
 
+    def league_row_specs(self, spec):
+        """The specs of the rolling driver's seat table (docs/az.md 14.8): per row the game package's `league_specs`
+        answer for the learner's seat in it, else `spec`; None without a league, without the hook, or when it changes
+        no row (the driver then plays `spec` alone, exactly as without the hook)."""
+        f = package.active().league_spec_fn(self.cfg['game'])
+        if self.league is None or f is None:
+            return None
+        table, kinds = L.rolling_table(self.cfg, {})
+        out = []
+        for row, kd in zip(table, kinds):
+            s = None
+            if kd is not None:
+                if len(row) != 2:
+                    raise ValueError('league_specs: two-player games only (one learner, one opponent)')
+                s = f(self, spec, 1 - kd[1])
+                if s is not None and (not isinstance(s, str) or not s.strip()):
+                    raise ValueError(f'the game package\'s league_specs hook answered {s!r}: a spec JSON or None')
+            out.append(spec if s is None else s)
+        return out if any(s != spec for s in out) else None
+
+    def check_league_specs(self):
+        """League games of their own spec (docs/az.md 14.8) need this machine's rolling driver: refused at the start
+        otherwise, never played with the wrong one."""
+        c = self.cfg
+        if self.league_row_specs(c['spec']) is None:
+            return
+        if c.get('selfplay_remote') or not c.get('rolling'):
+            raise SystemExit('the game package gives the league\'s games specs of their own (league_specs, docs/az.md '
+                             '14.8): rolling self-play on this machine only (rolling 1, selfplay_remote \'\')')
+
     def selfplay_spec(self, it):
         """Iteration `it`'s self-play spec (docs/az.md 40): the game package's `selfplay_specs` hook's answer, else
         (no hook, or it answers None) the run's spec. A spec of the hook's must be a non-empty string."""
@@ -934,6 +972,13 @@ class Run:
                     self.roll.set_spec(spec)
                     self.roll_spec = spec
                     self.log(f'iter {it} self-play: the rolling driver plays the game package\'s new spec from now on')
+            rows = self.league_row_specs(spec)
+            if rows != self.roll_rows:
+                # (docs/az.md 14.8: the league's games from now on play their row's spec; [] = the phase's again)
+                self.roll.set_row_specs(rows or [])
+                self.roll_rows = rows
+                self.log(f'iter {it} self-play: ' + ('the league\'s games play specs of their own by the learner\'s seat'
+                                                     if rows else 'the league\'s games play the phase\'s spec again'))
             drv, ev = self.roll, self.roll_ev
             evs, kinds = self.roll_evs, self.roll_kinds
             st0 = drv.stats()
@@ -1523,7 +1568,7 @@ class Run:
     def league_metrics(self, it, plan, local, remote, games, evs):
         """The iteration's `selfplay.league` (zero/league.py: the share, the current network's score
         against the past checkpoints, which ones), logged; the slots' inference time."""
-        lg = L.metrics(plan, local, remote, games, self.league.pick)
+        lg = L.metrics(plan, local, remote, games, self.league.pick, fixed=self.league.fixed_sha)
         lg['infer_s'] = round(sum(evs[k].seconds for k in self.league.keys() if k in evs), 2)
         for k in self.league.keys():
             if k in evs:
@@ -2504,6 +2549,10 @@ class Run:
         self.check_belief_heads(model_path(run, start))
         # the anchors and the held-out set (docs/az.md 20): checked now, refused before any work
         self.check_anchors()
+        if self.league is not None:
+            # the league's fixed opponents (docs/az.md 14.7): copied / checked now, refused before any work
+            self.league.prepare(start + 1)
+            self.check_league_specs()
         if c.get('heldout_shards'):
             from .heldout import HeldOut
             try:

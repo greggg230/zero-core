@@ -19,9 +19,11 @@
       settings - e.g. --set selfplay_league=0.25 -, every one its league may play: docs/az.md 14),
       the optimizer state when it belongs to K, the
       window's sample shards (those the fork's first training reads by its settings - window,
-      min_window_samples, after --set -; hard links on the same volume, --copy to copy), Elo results
+      min_window_samples, after --set -; hard links on the same volume, --copy to copy; --no-data: none, so
+      the fork's first trainings see only its own self-play - a best-response fork, docs/az.md 14.7), Elo results
       cut at K (every pool: elo/ and elo/<rule>/ - pairs and `logged` names of checkpoints after K
-      dropped, the fork plays its own; ratings refit at its first evaluation), metrics up to K and
+      dropped, the fork plays its own; ratings refit at its first evaluation), the league's fixed opponents
+      (league/: the run's copies and their record), metrics up to K and
       the source's config.json with the --set overrides (then the game package's `on_fork` hook, docs/az.md 49).
       The source is only read. Then: python tools/supervise.py runs/b (the run resumes after K). A co-training run
       (setting `resolver`, docs/az.md 11) is copied with its resolver network: the same of
@@ -336,7 +338,7 @@ def _portable(p):
     return portable_path(os.path.abspath(p).replace('\\', '/'))
 
 
-def continuation(source, dest, it=None, overrides=None, copy=False, net=None, allow_draft=False, farm=FARM_OWN):
+def continuation(source, dest, it=None, overrides=None, copy=False, net=None, allow_draft=False, farm=FARM_OWN, data=True):
     from .. import package
     from ..run import DEFAULTS, latest_iter, model_path
     if os.path.exists(os.path.join(dest, 'config.json')):
@@ -385,10 +387,10 @@ def continuation(source, dest, it=None, overrides=None, copy=False, net=None, al
         if os.path.exists(os.path.join(rsrc, 'config.json')):
             with open(os.path.join(rsrc, 'config.json')) as f:
                 rcfg = json.load(f)
-        _copy_run(rsrc, os.path.join(dest, 'resolver'), it, rcfg, copy)
+        _copy_run(rsrc, os.path.join(dest, 'resolver'), it, rcfg, copy, data=data)
         if os.path.exists(os.path.join(rsrc, 'config.json')):
             shutil.copy2(os.path.join(rsrc, 'config.json'), os.path.join(dest, 'resolver', 'config.json'))
-    need, dirs, rows = _copy_run(source, dest, it, cfg, copy, settings=settings)
+    need, dirs, rows = _copy_run(source, dest, it, cfg, copy, settings=settings, data=data)
     size = install_net(dest, it, net, cfg.get('game', 'toy'), settings) if net else None
     if size:
         cfg.update(size)
@@ -402,7 +404,7 @@ def continuation(source, dest, it=None, overrides=None, copy=False, net=None, al
     write_fork(dest, {'kind': 'continuation', 'source': _portable(source), 'iter': it, 'net': _portable(net) if net else None,
                       'farm': {'mode': farm or FARM_OWN, 'changes': farm_changes}, 'started': None})
     print(f'{source} @ iter {it} -> {dest}: {len(need)} checkpoints, {len(dirs)} data iterations, {len(rows)} metrics rows'
-          + (' (and its resolver network)' if co else ''))
+          + (' (and its resolver network)' if co else '') + ('' if data else ' (--no-data: no window shards)'))
     if size:
         print(f'checkpoint {it} = {net} ({", ".join(f"{k} {v}" for k, v in size.items())}): no optimizer state, '
               f'its Elo results dropped')
@@ -456,11 +458,11 @@ def window_dirs(source, it, settings):
     return out
 
 
-def _copy_run(source, dest, it, cfg, copy, settings=None):
+def _copy_run(source, dest, it, cfg, copy, settings=None, data=True):
     """Checkpoint `it` and those its Elo matches need (and, with the self-play league in `settings` -
     the fork's: the source's config with the --set overrides -, every past checkpoint its league may
     play, zero/league.py), its optimizer state, the window's shards (by the fork's settings,
-    window_dirs), Elo results cut at `it` (cut_pool), metrics up to `it` -> (checkpoints, data dirs,
+    window_dirs; `data` False: none), Elo results cut at `it` (cut_pool), the league's fixed opponents, metrics up to `it` -> (checkpoints, data dirs,
     metrics rows)."""
     from .. import elo, league
     from ..data import shard_paths
@@ -490,6 +492,8 @@ def _copy_run(source, dest, it, cfg, copy, settings=None):
     old = sorted(glob.glob(os.path.join(source, 'data', 'iter_*')), reverse=True)
     old = [d for d in old if int(os.path.basename(d)[5:9]) <= it][:max(window_iters(cfg, it + 1), 1) + 1]
     dirs = sorted(set(dirs) | set(old), reverse=True)
+    if not data:
+        dirs = []
     for d in dirs:
         for p in shard_paths(d):               # (never a quarantined *.bad.npz or a *.tmp.npz)
             _link(p, os.path.join(dest, 'data', os.path.basename(d), os.path.basename(p)), copy)
@@ -509,6 +513,12 @@ def _copy_run(source, dest, it, cfg, copy, settings=None):
             if dp or dn:
                 print(f"elo/{sub + '/' if sub else ''}results.json: {dp} pairs and {dn} evaluations of checkpoints after "
                       f"{it} dropped (the fork plays its own)")
+    # the league's fixed opponents (docs/az.md 14.7): the source's copies and their record
+    from ..league import FIXED_DIR
+    for p in glob.glob(os.path.join(source, FIXED_DIR, '*')):
+        if os.path.isfile(p) and not p.endswith('.tmp'):
+            os.makedirs(os.path.join(dest, FIXED_DIR), exist_ok=True)
+            shutil.copy2(p, os.path.join(dest, FIXED_DIR, os.path.basename(p)))
     rows = [m for m in read_metrics(source) if m['iter'] <= it]
     with open(os.path.join(dest, 'metrics.jsonl'), 'w', encoding='utf-8') as f:
         for m in rows:
@@ -535,6 +545,8 @@ def main(argv=None):
     ap.add_argument('--iter', type=int, default=None)
     ap.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
     ap.add_argument('--copy', action='store_true', help='copy shards instead of hard-linking them')
+    ap.add_argument('--no-data', action='store_true', help="no window shards: the fork's first trainings see only "
+                    "its own self-play (a best-response fork, docs/az.md 14.7)")
     ap.add_argument('--net', default=None, help="another network as the fork's checkpoint K (module docstring)")
     ap.add_argument('--allow-draft', action='store_true', help="continue a run of the game's draft token layout (R16)")
     ap.add_argument('--farm', default=FARM_OWN, metavar='own|none|NAME',
@@ -545,7 +557,7 @@ def main(argv=None):
     for kv in a.set:
         k, _, v = kv.partition('=')
         over[k.strip().replace('-', '_')] = parse_value(v)
-    continuation(a.source, a.dest, a.iter, over, a.copy, a.net, a.allow_draft, a.farm)
+    continuation(a.source, a.dest, a.iter, over, a.copy, a.net, a.allow_draft, a.farm, data=not a.no_data)
     return 0
 
 

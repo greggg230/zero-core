@@ -946,6 +946,9 @@ pub trait DynDriver: Send + Sync {
     fn set_game_log(&mut self, on: bool) -> Result<(), String>;
     /// Rolling mode, between phases: the games started from now on play `spec` (`Driver::set_spec`).
     fn set_spec(&mut self, spec: &str) -> Result<(), String>;
+    /// Rolling mode, between phases: the games started from now on play their seat-table row's spec
+    /// (`Driver::set_row_specs`).
+    fn set_row_specs(&mut self, specs: &[String]) -> Result<(), String>;
     fn end_phase(&mut self);
     fn take_results(&mut self) -> Vec<GameResult>;
     fn take_samples(&mut self) -> Vec<Record>;
@@ -1006,6 +1009,10 @@ impl<G: SearchGame> DynDriver for Driver<G> {
     }
     fn set_spec(&mut self, spec: &str) -> Result<(), String> {
         Driver::set_spec(self, spec)
+    }
+
+    fn set_row_specs(&mut self, specs: &[String]) -> Result<(), String> {
+        Driver::set_row_specs(self, specs)
     }
     fn end_phase(&mut self) {
         Driver::end_phase(self)

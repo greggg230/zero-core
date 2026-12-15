@@ -2465,6 +2465,10 @@ struct Shared<G: SearchGame> {
     sample_rows: AtomicBool,
     /// Games finishing from now on carry their log (`Driver::set_game_log`, docs/search.md 2.20).
     game_log: AtomicBool,
+    /// A rolling driver's specs per row of its seat table (`set_row_specs`, docs/search.md 2.24): game gid plays entry
+    /// gid % len, parsed and as JSON; empty (the default): every game `spec`.
+    #[allow(clippy::type_complexity)]
+    row_specs: Mutex<Arc<Vec<(G::Spec, Arc<String>)>>>,
     /// The JSON of `spec` (`DriverCfg::spec`, or the last `set_spec`'s): `GameFailure::spec`.
     spec_json: Mutex<Arc<String>>,
     /// The games dropped after a panic and not taken yet (`Driver::take_failures`, docs/search.md 2.18).
@@ -2880,6 +2884,7 @@ impl<G: SearchGame> Driver<G> {
             sample_rows: AtomicBool::new(true),
             game_log: AtomicBool::new(false),
             spec_json: Mutex::new(Arc::new(spec_json)),
+            row_specs: Mutex::new(Arc::new(Vec::new())),
             failures: Mutex::new(Vec::new()),
         });
         let mut workers = Vec::new();
@@ -3378,6 +3383,43 @@ impl<G: SearchGame> Driver<G> {
         }
         *lock(&self.sh.spec) = Arc::new(s);
         *lock(&self.sh.spec_json) = Arc::new(spec.to_string());
+        Ok(())
+    }
+
+    /// Rolling mode, between phases (`paused`): the games the driver starts from now on play their seat-table row's
+    /// spec (docs/search.md 2.24) - game gid, whose seats are `DriverCfg::games[gid % len]`, plays `specs[gid % len]`
+    /// (JSON, the game's `parse_spec`), so a spec can follow which seat plays which role (a league whose opponent
+    /// changes seats). One spec per row, in the table's order; a queued setup's spec still comes first; games in flight
+    /// keep theirs. An empty list: the driver's one spec again (`set_spec`'s). An error keeps the specs of before: not
+    /// a rolling driver, a phase running, another number of specs, one that does not parse, a bot it does not know,
+    /// branched games or archive starts (each names its games' specs itself).
+    pub fn set_row_specs(&mut self, specs: &[String]) -> Result<(), String> {
+        self.check_error()?;
+        if !self.sh.cfg.rolling {
+            return Err("set_row_specs: not a rolling driver".into());
+        }
+        if !self.paused() {
+            return Err("set_row_specs: the current phase has not ended".into());
+        }
+        if self.sh.cfg.branch.is_some() || self.sh.cfg.starts.is_some() {
+            return Err("set_row_specs: not with branched games or archive starts".into());
+        }
+        if !specs.is_empty() && specs.len() != self.sh.cfg.games.len() {
+            return Err(format!("set_row_specs: {} specs for a seat table of {} rows", specs.len(), self.sh.cfg.games.len()));
+        }
+        let mut out = Vec::with_capacity(specs.len());
+        for (i, js) in specs.iter().enumerate() {
+            let s = G::parse_spec(js).map_err(|e| format!("set_row_specs: row {i}: {e}"))?;
+            for &k in &self.sh.cfg.games[i] {
+                if let SeatCfg::Bot(name) = &self.sh.cfg.seats[k as usize] {
+                    if make_bot::<G>(&s, name, 0).is_none() {
+                        return Err(format!("set_row_specs: row {i}: unknown bot {name:?} for {} with this spec", G::NAME));
+                    }
+                }
+            }
+            out.push((s, Arc::new(js.clone())));
+        }
+        *lock(&self.sh.row_specs) = Arc::new(out);
         Ok(())
     }
 

@@ -1034,6 +1034,59 @@ fn set_spec_plays_the_new_spec_in_the_games_started_after_it() {
 }
 
 #[test]
+fn row_specs_follow_the_seat_table() {
+    // docs/search.md 2.24: with a spec per row of the seat table, game g plays row g % len's spec - exactly game g of a
+    // driver made with that spec alone (the same streams) -, its log names it, and [] is the driver's one spec again
+    let mut c = cfg(vec![SeatCfg::Bot("heuristic".into())], vec![vec![0, 0], vec![0, 0]], &[]);
+    c.record = false;
+    c.rolling = true;
+    c.concurrency = 3;
+    let (a, b) = (r#"{"food": [20, 0]}"#.to_string(), r#"{"food": [0, 20]}"#.to_string());
+    let play = |spec: &str, rows: Option<Vec<String>>, off: bool| {
+        let mut cc = c.clone();
+        cc.spec = spec.into();
+        let mut d = Driver::<ToyGame>::new(cc).unwrap();
+        d.set_game_log(true).unwrap();
+        if let Some(r) = rows {
+            d.set_row_specs(&r).unwrap();
+            if off {
+                d.set_row_specs(&[]).unwrap();
+            }
+        }
+        d.resume(12, 0).unwrap();
+        let mut rows = run(&mut d).0;
+        rows.sort_by_key(|r| r.gid);
+        rows
+    };
+    let key = |r: &GameResult| (r.steps, r.scores.clone());
+    let find = |v: &[GameResult], g: u32| v.iter().find(|r| r.gid == g).map(key);
+    let (ra, rb, r0) = (play(&a, None, false), play(&b, None, false), play("{}", None, false));
+    let mixed = play("{}", Some(vec![a.clone(), b.clone()]), false);
+    let mut differ = 0;
+    for r in &mixed {
+        let (own, other, js) = if r.gid % 2 == 0 { (&ra, &rb, &a) } else { (&rb, &ra, &b) };
+        if let Some(w) = find(own, r.gid) {
+            assert_eq!(key(r), w, "game {}", r.gid);
+        }
+        differ += find(other, r.gid).is_some_and(|o| o != key(r)) as u32;
+        assert_eq!(*r.log.as_ref().unwrap().spec, *js, "game {}'s log names its row's spec", r.gid);
+    }
+    assert!(differ > 0, "the rows' specs changed a game");
+    for r in &play("{}", Some(vec![a.clone(), b.clone()]), true) {
+        assert!(find(&r0, r.gid).is_none_or(|w| w == key(r)), "game {}: off again", r.gid);
+    }
+    // refused: another number of specs, one that does not parse, a running phase, a driver that is not rolling
+    let mut d = Driver::<ToyGame>::new(c.clone()).unwrap();
+    assert!(d.set_row_specs(&[a.clone()]).unwrap_err().contains("2 rows"));
+    assert!(d.set_row_specs(&[a.clone(), r#"{"food": "x"}"#.into()]).unwrap_err().contains("row 1"));
+    d.resume(4, 0).unwrap();
+    assert!(d.set_row_specs(&[a.clone(), b.clone()]).unwrap_err().contains("phase"));
+    let mut plain = c.clone();
+    plain.rolling = false;
+    assert!(Driver::<ToyGame>::new(plain).unwrap().set_row_specs(&[a, b]).unwrap_err().contains("rolling"));
+}
+
+#[test]
 fn queued_setups_are_shared_between_the_groups() {
     // a queue_only driver of 2 groups x 8 slots fed 8 setups (as an evaluation's matches arrive):
     // each group gets 4 of them, so the groups' batches alternate at full size (the first group

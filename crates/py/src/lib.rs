@@ -1036,6 +1036,13 @@ impl PySearchDriver {
     fn set_spec(&mut self, spec: &str) -> PyResult<()> {
         self.d.set_spec(spec).map_err(rerr)
     }
+
+    /// Rolling mode, between phases: the games the driver starts from now on play the spec of their row of the seat
+    /// table - game gid `specs[gid % len(specs)]`, one JSON string per row; [] = the driver's one spec again
+    /// (docs/search.md 2.24).
+    fn set_row_specs(&mut self, specs: Vec<String>) -> PyResult<()> {
+        self.d.set_row_specs(&specs).map_err(rerr)
+    }
     fn end_phase(&mut self) {
         self.d.end_phase()
     }

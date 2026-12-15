@@ -1057,6 +1057,18 @@ empty call: the same buffers), `tokens_sparse_checks_the_columns`; Python: tests
 `test_batches_without_tails_search_the_same` (`toy_tail_hist` with the uniform evaluator, tails on and off: no tail
 keys, the same samples array for array).
 
+### 2.24 A spec per row of the seat table (`set_row_specs`; MTG Zero's specialist runs, 2026-12-15)
+
+`set_row_specs(specs)` (a rolling driver, between phases: `paused()`): one spec per row of the seat table, in its order.
+Every game the driver starts from then on plays its own row's spec: game gid has the seats of row `gid % len` and plays
+`specs[gid % len]`. So a setup can follow the seat a player sits in (the league's learner changes seats every game:
+docs/az.md 14.8). A queued setup's spec still comes first; games in flight keep theirs; `[]` goes back to the driver's
+one spec. The game log and a failure's record name the game's own spec, so both replay as before.
+
+Refused (the specs of before kept): a driver that is not rolling, a phase running, another number of specs than rows, a
+spec that does not parse, a bot that spec does not know, branched games or archive starts. Never called: nothing
+changes. Test: `driver::tests::row_specs_follow_the_seat_table`.
+
 ## 3. MCTS semantics (reference: `zero/mcts.py`)
 
 * **Node** = one decision as the search sees it: decider, legal options (fixed for the node),
