@@ -731,6 +731,11 @@
    "of": "selfplay_league",
    "why": "a setting of selfplay_league (unused while it is off)"
   },
+  "selfplay_league_fixed": {
+   "class": "param",
+   "of": "selfplay_league",
+   "why": "a setting of selfplay_league (unused while it is off)"
+  },
   "selfplay_league_pick": {
    "class": "param",
    "of": "selfplay_league",
