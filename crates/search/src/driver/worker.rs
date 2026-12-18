@@ -555,6 +555,7 @@ fn init_slot<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, n_: &m
     slot.records.clear();
     slot.pdedup.reset();
     slot.rq.clear();
+    slot.rv.clear();
     slot.view_wait.clear();
     slot.pending = None;
     slot.ext_payload = None;
@@ -643,6 +644,7 @@ fn drop_game<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, msg: S
     slot.records.clear();
     slot.pdedup.reset();
     slot.rq.clear();
+    slot.rv.clear();
     slot.view_wait.clear();
     slot.drop_trees();
     slot.look = None;
@@ -732,12 +734,13 @@ fn advance_slot<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, bufs: &mut [L
             continue;
         }
         let seat = nn_seat(cfg, slot.gid, p).ok_or("internal: a seat without a player")?;
-        if slot.key_step != slot.steps && cfg.branch.as_ref().is_some_and(|b| b.neartie().is_some()) {
+        if slot.key_step != slot.steps && cfg.branch.as_ref().is_some_and(|b| b.one_alt()) {
             // near-tie branches (docs/search.md 2.11.1), once per network decision state: a game holding a branch point
             // keeps the state's merge key; a branch after its deviation checks it against its game's - a merge ends it
-            // (the loop's top) - and plays its deviation, the runner-up, at its first decision without a search
+            // (the loop's top) - and plays its deviation, the runner-up, at its first decision without a search. A kind
+            // branch (2.11.2) plays its deviation the same way and never merges.
             slot.key_step = slot.steps;
-            if merge_point(slot) {
+            if cfg.branch.as_ref().is_some_and(|b| b.neartie().is_some()) && merge_point(slot) {
                 continue;
             }
             if slot.dev_left > 0 {
@@ -1184,6 +1187,7 @@ fn teacher_step<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSea
         let step = slot.trace.as_ref().map_or(0, |t| t.len() as u32);
         slot.records.push(Held::pack(Record { x, player: p as u8, n_players: slot.n as u8, opts, pi: target, z: [0.0; MAX_SEATS], q: [0.0; MAX_SEATS], sc: [0.0; MAX_SEATS], net: slot.net, aux, step, tail, ov }));
         slot.rq.push(None);
+        note_value_q(slot.game.as_ref().unwrap(), seat, slot.records.len() - 1..slot.records.len(), &mut slot.rv);
         n.recorded += 1;
     }
     n.teacher += 1;
@@ -1499,14 +1503,25 @@ fn merge_point<G: SearchGame>(slot: &mut Slot<G>) -> bool {
     false
 }
 
-/// A near-tie branch's deviation (docs/search.md 2.11.1): the runner-up its game's search could not separate from
-/// the game's move, played at the branch's first network decision (the branch point) without a search; nothing
-/// recorded.
+/// Outcome-weighted value targets (docs/search.md 3.23): the records `records` - made at the pending decision of the
+/// live game `g` - take the seat's `value_q_tags` v of the decision's class (`SearchGame::decision_tag`), if listed.
+fn note_value_q<G: SearchGame>(g: &G, seat: &NnSeat, records: std::ops::Range<usize>, rv: &mut Vec<(u32, f32)>) {
+    if seat.value_q_tags.is_empty() {
+        return;
+    }
+    if let Some(v) = seat.value_q_of(g.decision_tag()) {
+        rv.extend(records.map(|i| (i as u32, v)));
+    }
+}
+
+/// A one-deviation branch's deviation: a near-tie branch's (docs/search.md 2.11.1) - the runner-up its game's search
+/// could not separate from the game's move - or a kind branch's (2.11.2) - another option drawn at its branch point;
+/// played at the branch's first network decision (the branch point) without a search; nothing recorded.
 fn play_alt<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, key: &mut Vec<u64>, n: &mut Tally) -> Result<(), String> {
-    let alt = slot.branch.as_ref().and_then(|b| b.alt).ok_or("internal: a near-tie deviation without its runner-up")?;
+    let alt = slot.branch.as_ref().and_then(|b| b.alt).ok_or("internal: a one-deviation branch without its deviation")?;
     slot.ensure_legal();
     if !slot.legal.contains(&alt) {
-        return Err(format!("internal: a near-tie branch's runner-up {alt} is not legal at its branch point"));
+        return Err(format!("internal: a branch's deviation {alt} is not legal at its branch point"));
     }
     if let Some(b) = slot.branch.as_mut() {
         b.played += 1;
@@ -1603,6 +1618,7 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
     // (a branch records nothing before its deviation moves are played: docs/search.md 2.11)
     let rec = cfg.record && seat.selfplay && seat.record && slot.full && slot.dev_left == 0;
     if rec {
+        let r0 = slot.records.len();
         let g = slot.game.as_ref().unwrap();
         // a value-only decision (docs/search.md 3.20, opt-in by the game): the decider's row without its options and
         // policy target - a value-only row of the seat to move; its q, auxiliary targets and everything else as below
@@ -1676,6 +1692,9 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
                 n.view_recorded += 1;
             }
         }
+        // (the records of this state - the decider's and its value-only rows - at a listed decision class: their value
+        // target, docs/search.md 3.23)
+        note_value_q(slot.game.as_ref().unwrap(), seat, r0..slot.records.len(), &mut slot.rv);
     }
     // branching (docs/search.md 2.11): the reservoir over the game's eligible decisions - a
     // recording self-play seat's search of a decision (>= 2 options) that is not minor - keeps a copy
@@ -1695,6 +1714,26 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
                     if f.rng.unit() * (f.seen as f64) < 1.0 {
                         let tag = g.decision_tag();
                         f.point = Some(ForkPoint { game: g.clone(), decisions: slot.decisions, steps: slot.steps, moves: slot.moves.clone(), at: f.seen - 1, action: a, prefix: slot.fail_log.clone(), alt: Some(alt), gap, tag });
+                    }
+                }
+            }
+        }
+    } else if let Some(tags) = cfg.branch.as_ref().and_then(|b| b.kinds()) {
+        // the kind rule (docs/search.md 2.11.2): a game's (never a branch's) recording self-play seat's searched decision
+        // that is not minor, of a listed class, with another option `branch_alt_ok` accepts - the reservoir of a game
+        // that drew a branch keeps it with its deviation, drawn uniformly among those options from the branch stream
+        if let Some(f) = slot.fork.as_mut() {
+            let g = slot.game.as_ref().unwrap();
+            if cfg.record && seat.selfplay && seat.record && !g.minor_decision() {
+                let tag = g.decision_tag();
+                if tags.binary_search(&tag).is_ok() {
+                    let alts: Vec<u16> = acts.iter().copied().filter(|&b| b != a && g.branch_alt_ok(a, b)).collect();
+                    if !alts.is_empty() {
+                        f.seen += 1;
+                        if f.rng.unit() * (f.seen as f64) < 1.0 {
+                            let alt = alts[f.rng.below(alts.len() as u32) as usize];
+                            f.point = Some(ForkPoint { game: g.clone(), decisions: slot.decisions, steps: slot.steps, moves: slot.moves.clone(), at: f.seen - 1, action: a, prefix: slot.fail_log.clone(), alt: Some(alt), gap: 0.0, tag });
+                        }
                     }
                 }
             }
@@ -1861,6 +1900,7 @@ fn finish<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &mut Vec<G
     let records = std::mem::take(&mut slot.records);
     slot.pdedup.reset();
     let rq = std::mem::take(&mut slot.rq);
+    let rv = std::mem::take(&mut slot.rv);
     slot.view_wait.clear();
     slot.drop_trees();
     slot.look = None;
@@ -1884,17 +1924,17 @@ fn finish<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &mut Vec<G
         let records: Vec<ParkedRecord> = if cfg.record { records.into_iter().map(|h| ParkedRecord::park(h.unpack())).collect() } else { Vec::new() };
         let bytes = records.iter().map(|r| r.bytes()).sum::<usize>() as u64;
         let Done { gid, tag, n, steps, decisions, ext_moves, .. } = done;
-        parked.push(Parked { gid, tag, game: g, n, records, rq, steps, decisions, ext_moves, payload, bytes, start });
+        parked.push(Parked { gid, tag, game: g, n, records, rq, rv, steps, decisions, ext_moves, payload, bytes, start });
         return Ok(());
     }
     // (a near-tie branch point's game: its outcome as its records get it, for the branch's merge - only a game with a
     // result: one cut at max_steps or aborted gives its branch nothing to merge with, docs/search.md 2.11.1)
-    let main_out = if over && fork.as_ref().is_some_and(|f| f.point.as_ref().is_some_and(|p| p.alt.is_some())) {
+    let main_out = if over && cfg.branch.as_ref().is_some_and(|b| b.neartie().is_some()) && fork.as_ref().is_some_and(|f| f.point.as_ref().is_some_and(|p| p.alt.is_some())) {
         Some(GameOutcome { res: result_of(&g, over, done.resign.as_ref(), done.n), margins: (0..done.n).map(|i| g.margin(i)).collect(), scores: (0..done.n).map(|i| g.score(i)).collect() })
     } else {
         None
     };
-    let mut row = emit(cfg.record, sh.sample_rows.load(Ordering::Relaxed), &g, over, done, records, rq, samples);
+    let mut row = emit(cfg.record, sh.sample_rows.load(Ordering::Relaxed), &g, over, done, records, rq, &rv, samples);
     // (its branch's row follows from this slot: a records writer keeps the two in one file, docs/search.md 2.17)
     row.branched = fork.as_ref().is_some_and(|f| f.point.is_some());
     results.push(row);
@@ -1932,6 +1972,7 @@ fn finish_episode<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &m
     let records = std::mem::take(&mut slot.records);
     slot.pdedup.reset();
     let rq = std::mem::take(&mut slot.rq);
+    let rv = std::mem::take(&mut slot.rv);
     let rs = resign.as_ref().map(|r| r.info());
     let loser = match rs.as_ref().filter(|_| resigned).map(|r| r.winner) {
         Some(Some(w)) => Some(1 - w as usize),
@@ -1943,7 +1984,7 @@ fn finish_episode<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &m
     if slot.trace.is_some() {
         slot.trace_setups.push(g.record_setup());
     }
-    let row = emit(cfg.record, true, &g, over, done, records, rq, &mut ch.samples);
+    let row = emit(cfg.record, true, &g, over, done, records, rq, &rv, &mut ch.samples);
     // (an aborted episode's margin is never asked: `SearchGame::aborted`)
     let margins: Vec<f32> = if over { (0..n).map(|i| g.margin(i)).collect() } else { vec![0.0; n] };
     ch.steps += row.steps;
@@ -2080,6 +2121,7 @@ fn spawn_branch<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, mut
     slot.records.clear();
     slot.pdedup.reset();
     slot.rq.clear();
+    slot.rv.clear();
     slot.view_wait.clear();
     slot.pending = None;
     slot.ext_payload = None;
@@ -2167,7 +2209,7 @@ fn game_log<G: SearchGame>(sh: &Shared<G>, slot: &Slot<G>, g: &G, records: &[Hel
 ///
 /// A merged near-tie branch (`Done::outcome`, docs/search.md 2.11.1): its row's result and scores and its records' z
 /// and sc are its game's.
-pub(super) fn emit<G: SearchGame, S: FromHeld>(record: bool, rows: bool, g: &G, over: bool, mut d: Done, records: Vec<Held>, rq: Vec<Option<[f64; MAX_SEATS]>>, samples: &mut Vec<S>) -> GameResult {
+pub(super) fn emit<G: SearchGame, S: FromHeld>(record: bool, rows: bool, g: &G, over: bool, mut d: Done, records: Vec<Held>, rq: Vec<Option<[f64; MAX_SEATS]>>, rv: &[(u32, f32)], samples: &mut Vec<S>) -> GameResult {
     let n = d.n;
     let out = d.outcome.take();
     let res: [f32; MAX_SEATS] = match &out {
@@ -2207,7 +2249,8 @@ pub(super) fn emit<G: SearchGame, S: FromHeld>(record: bool, rows: bool, g: &G, 
             Some(o) => o.margins,
             None => (0..n).map(|i| g.margin(i)).collect(),
         };
-        for (mut h, rq) in records.into_iter().zip(rq) {
+        let mut rv = rv.iter().peekable();
+        for (i, (mut h, rq)) in records.into_iter().zip(rq).enumerate() {
             let r = &mut h.rec;
             for j in 0..n {
                 let s = (r.player as usize + j) % n;
@@ -2217,6 +2260,19 @@ pub(super) fn emit<G: SearchGame, S: FromHeld>(record: bool, rows: bool, g: &G, 
                     None => res[s],
                 };
                 r.sc[j] = margins[s];
+            }
+            // an outcome-weighted value target (docs/search.md 3.23, `NnSeat::value_q_tags`): q pulled to the outcome,
+            // (1 - v) z + v q (v 0: z exactly; v 1: q unchanged) - z stays the outcome, so a game record replays it
+            if let Some(&(_, v)) = rv.next_if(|x| x.0 as usize == i) {
+                for j in 0..n {
+                    r.q[j] = if v == 0.0 {
+                        r.z[j]
+                    } else if v == 1.0 {
+                        r.q[j]
+                    } else {
+                        (1.0 - v) * r.z[j] + v * r.q[j]
+                    };
+                }
             }
             samples.push(S::from_held(h, rows));
         }

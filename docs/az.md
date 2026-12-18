@@ -125,6 +125,7 @@ settings a run has not stored yet; a run directory keeps its settings across cod
 | `allow_draft_layout` | 0 | 1 = a run may train on a game package's token layout marked `draft` (variable-length rows: MTG Zero's layout v7 while it is built, R16); 0: such a run is refused at start (exit 78). A layout without `draft` - every layout of before - is unaffected (43.4) |
 | `train_static` | 0 | 1 = a token network trains through its static forward (`TokenNet.forward_static`, the inference graphs': each batch one chunk of its longest row's tokens, no host sync) with a fused AdamW on CUDA, and a sparse window's batches travel as their non-zeros (dense on the device): the same batches and losses, the updates up to float32 rounding; ~2.8x a step on MTG Zero's Delver network (10.9). Another network is refused |
 | `value_q`, `value_q_warmup`, `margin_loss_w` | 0.5, 5, 0.5 | value target blend with the root search estimate; margin loss weight |
+| `value_q_tags` | '' | outcome-weighted value targets (section 89, docs/search.md 3.23): 'tag:v,...' (v in [0, 1]) - the self-play records at those decision classes get q = (1 - v) z + v q, so value_q is scaled by v there ('2:0': MTG Zero's keep / mulligan decision learns from the outcome alone); '' = off |
 | `yardstick` | heuristic | the Elo anchor (1000): a built-in bot or `ext:<name>` (toy: `ext:toyheur`; Caverna, Glass Road: `ext:jsbot`) |
 | `eval_games`, `eval_sims`, `eval_random_games`, `eval_every` | 200, 32, 50, 1 | evaluation vs the yardstick and vs random (`eval_random_games` 0: no random match; the reference games still rate the random bot unless `ref_games` is 0) |
 | `elo_games`, `ref_games` | 100, 400 | games per Elo match (checkpoints 1, 2, 4 ... 32 evaluations back, i.e. x `eval_every` iterations; or `elo_offsets`; 0 = no checkpoint-vs-checkpoint matches, with `elo_anchors` the anchor games only: 56.2); random vs yardstick reference games (once per Elo pool) |
@@ -184,6 +185,7 @@ settings a run has not stored yet; a run directory keeps its settings across cod
 | `selfplay_league_fixed` | '' | fixed opponents instead of the pool (section 14.7): frozen checkpoints, 'path' or 'label=path', comma-separated (label = the file's stem by default), each copied once into the run's `league/<label>.pt` with its sha256 recorded (another file under a recorded label is refused, exit 78); the slots play those copies (`fixed:<label>` in the metrics). With `selfplay_league` 1.0 every self-play game is the current network against them: a best-response run. Needs `selfplay_league` > 0, the pool at its default (not read), slots <= the fixed opponents. '' = off |
 | `selfplay_branch`, `selfplay_branch_moves`, `selfplay_branch_temp`, `selfplay_branch_differ` | 0.0, 3, 2.0, 0 | branched self-play games (section 24, docs/search.md 2.11): this share of the games each spawn one branch game from a copy of their state at a uniformly drawn decision of theirs - 1..`moves` deviation moves sampled from the network's priors at temperature `temp` (never recorded; `differ` 1: the first never the game's own move), then normal self-play, its rows' z its own outcome; a branch counts as one of the iteration's games. 0 = off (nothing changes); needs rolling self-play (`rolling` 1 or `selfplay_remote`); single-game runs without the league |
 | `selfplay_branch_rule`, `selfplay_branch_eps`, `selfplay_branch_n_min`, `selfplay_branch_p_min`, `selfplay_branch_q_lo`, `selfplay_branch_q_hi` | 'uniform', 0.02, 4, 0.02, 0.1, 0.9 | near-tie branches (section 72, docs/search.md 2.11.1; with `selfplay_branch` > 0): 'neartie' draws the branch point among decisions where the runner-up (visits >= `n_min`, prior >= `p_min`) has a root Q within `eps` of the played move's, whose Q is in [`q_lo`, `q_hi`]; the branch plays that runner-up (one deviation), and ends with its game's outcome where it reaches one of its game's later states (the game's `merge_key`). 'uniform' = the branched games above (nothing changes) |
+| `selfplay_branch_tags` | '' | kind branches (section 89, docs/search.md 2.11.2; with `selfplay_branch` > 0 and `selfplay_branch_rule` 'kind', required there and refused with the other rules): the decision classes that branch, comma-separated `SearchGame::decision_tag` values (MTG Zero: 1 + `DecisionKind`, the mulligan '2'); the branch plays another option there (uniform among those the game's `branch_alt_ok` accepts), then normal self-play with its own outcome |
 | `selfplay_archive`, `selfplay_archive_p` | '', 0.1 | archive starts (section 24): this share of the games start from a position of the archive file (format 'zero-archive/1', built for the run's spec by the game's own tool: MTG Zero's `tools/delver_archive.py`) instead of a new deal. '' = off |
 | `selfplay_resign_t`, `selfplay_resign_k`, `selfplay_resign_noresign` | 0.0, 5, 0.1 | self-play resignation (section 27, docs/search.md 3.14): t > 0 = a self-play game ends when `k` consecutive full searches (the recorded ones; never fast or minor) found one seat's root win estimate >= 1 - t, the same seat each time, scored as that seat's win, every record kept (z the resignation's); this share of the games (a hash of seed and game) never resigns and reports where it would have (`selfplay.resign`: the live wrong-resignation rate; 1 = a dry run). Evaluations never resign. 0 = off (nothing changes); two-player single-game runs without the league |
 | `aux_<name>_w` (one per target the game package declares: the toy's `aux_next_card_w`, MTG Zero's `aux_belief_w`) | 0.0 | an auxiliary training target (section 15): > 0 = self-play records the game's per-decision target with every sample (shard key `aux`), the network gets an auxiliary head (a new run's first network; added to a checkpoint without one at its next training, everything else exactly as it was) and training adds this weight x the target's loss. 0 = off: nothing recorded, built or trained, the run of before bit for bit (section 15.6) |
@@ -11224,3 +11226,72 @@ equals the dense one, bit for bit (600 batches, 2.2M tokens; again with a 2 MB b
 **Measured** (the desktop, CPU, beside a live run): a recorded 384-row EoE batch, the hashed cache with the default
 budget 561 ms (emptied every batch), with 3 GB 238 ms; the indexed `prepare` 21 ms (CPU embed included); the driver's
 batches 7x faster to hand over (no tail made dense: 3.3 s -> 0.5 s over 600 batches of 32 games).
+
+## 89. Kind branches and outcome-weighted value targets: self-play that tries the other option at chosen decision classes, and learns those decisions from their outcomes (`selfplay_branch_rule` 'kind', `selfplay_branch_tags`, `value_q_tags`; MTG Zero's EoE mulligans, 2026-12-17)
+
+### 89.1 Why
+
+MTG Zero's Edge of Eternities sealed networks (its ENGINE.md, the EoE runs) almost never mulligan: ~3% of hands, while
+they keep nearly every 0-land and 6-7-land opener - and in their own self-play logs a kept 0-lander wins ~15%, a kept
+7-lander ~20-25%, a mulliganed hand ~37-40%, a 2-5-lander ~53%. Two things keep it there. The search never tries the
+mulligan (its prior is tiny and its value unmeasured), so self-play never sees what a mulligan's hand is worth; and the
+value target (1 - value_q) z + value_q q with a high value_q (0.9 there) makes the rare opening decision learn mostly its
+own search estimate back. The aim is that the network DISCOVERS mulligans by learning - no hand-written keep rule, no
+land-count feature: (a) put the mulligan's line into self-play, (b) let the opening decision's value come from real
+outcomes. Both are general: the game names its decision classes (`SearchGame::decision_tag`), the run names which.
+
+### 89.2 What it does
+
+* **Kind branches** (`selfplay_branch` p > 0, `selfplay_branch_rule` 'kind', `selfplay_branch_tags` '2'; driver:
+  docs/search.md 2.11.2): a share p of the games each spawn one branch at a decision drawn uniformly among their
+  recording seats' searched decisions of the listed classes; the branch plays another option there (uniform among those
+  the game's `branch_alt_ok` accepts: for a keep / mulligan decision, the other one), without a search and recorded
+  nowhere, then plays on as normal self-play with its own outcome. Its rows start right after the deviation: the
+  mulliganed player's next keep / mulligan decision with the new hand, the cards put on the bottom, the opponent's
+  decisions, the whole game - all labelled with that game's result. The game itself is untouched; a branch is one of the
+  iteration's games (section 24's quotas); it never merges. Per game, not per decision (2.11.2 says why).
+* **Outcome-weighted value targets** (`value_q_tags` 'tag:v,...'; docs/search.md 3.23): every self-play record made at a
+  decision of a listed class (the decider's row, a teacher decision's, the value-only rows of that state) gets q = (1 -
+  v) z + v q at the game's end, z (the outcome) unchanged: the trainer's target there is (1 - value_q v) z + value_q v q.
+  '2:0': the keep / mulligan decision's rows train on the outcome alone, at any value_q and warmup. Rows of a branch's
+  later decisions of the class (the mulliganed hand's keep / mulligan decision) take it too. The setting rides on the
+  self-play seat (`games.nn_seat`'s `value_q_tags`, [[tag, v], ...]; `zero/valuetags.py`); evaluations never carry it.
+
+Both are off by default: `selfplay_branch_tags` '' and `value_q_tags` '' leave every seat dict, driver, row and record
+of before byte for byte (the seat has no key, the branch dict is the uniform or near-tie rule's). They are independent
+and can be used alone or together.
+
+**Metrics.** Kind branches: `selfplay.forks.kind` {branches, tags: decision tag -> [branches, 0]} and the `forks` log
+line's 'kind branches N at tags ...' (the near-tie block is not reported for this rule). The value target has no metric
+of its own (the rows are ordinary rows).
+
+**Executors.** Remote self-play (5.3) plays both from the run's config; a worker's hello reports the branch rule
+(`forks.fingerprint`: 'branch p=.. rule=kind tags=..') and the value targets (`valuetags.fingerprint`), and a worker of
+an older checkout - which would branch otherwise or record the plain targets - is refused. The farm's native worker
+(zero_worker): `selfplay_branch_tags` and `value_q_tags` are 'play' settings of `run_settings.json`, read by
+`settings::branch_of` / `settings::selfplay_seat` exactly as Python builds them (`tools/driver_settings_dump.py
+--compare-worker`), so an older worker build calls them unknown and refuses the run. Game records (records/2) carry a
+kind branch like a near-tie one and the pulled q as written; the trainer's replay of a farm record gives the driver's
+own rows (tested).
+
+### 89.3 Costs
+
+Kind branches: one extra game for a share p of the games (a branch starts at the opening, so it is nearly a whole game:
+at p 0.5 about a third of the iteration's games are branches, at the same `games` quota). A copy of the state at each
+kept eligible decision (a few a game). Value targets: a sorted lookup per recorded decision when on; nothing when off.
+
+### 89.4 Tests and checks
+
+Rust (`driver::tests::kind`, `settings::tests`, `zero_worker::settings::tests::kind_branches_and_value_q_tags_are_the_python_drivers`;
+docs/search.md 2.11.2 / 3.23 list them), `neartie::branch_records_replay_to_the_drivers_rows_bit_for_bit` with the kind
+rule; tests/test_kind_branches.py: the bindings' branch dict, rows and refusals, the run settings' checks, kwargs,
+fingerprints, description and summary, the records' q at the listed classes only (v 0 / 0.5 / 1, every other array
+equal), game records replaying the pulled rows, and rolling toy runs with each setting (the kind rule on the toy's one
+class; `value_q_tags` '0:0': every shard row's q is its z). `PickGame`'s spec gains `tags` (default false: its
+decision tag 0, as before) for these tests. The existing branch, near-tie, forks and worker-settings tests pass
+unchanged (the near-tie binding test's message for an unknown rule now lists 'kind').
+
+### 89.5 Measured
+
+Nothing yet: MTG Zero's A/B (an EoE fork, control vs kind branches at the mulligan with '2:0' value targets) is the
+first use.

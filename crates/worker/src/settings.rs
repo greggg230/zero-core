@@ -292,7 +292,7 @@ pub fn selfplay_seat(c: &Settings, key: &str) -> Result<Value, String> {
         (PyJson::Float(0.0), PyJson::Int(5), PyJson::Float(0.1))
     };
     let g = |k: &str, d: PyJson| c.get(k).cloned().unwrap_or(d);
-    nn_seat(SeatArgs {
+    let mut seat = nn_seat(SeatArgs {
         key: key.into(),
         pre: "selfplay_",
         sims: c.req("sims")?.clone(),
@@ -329,7 +329,46 @@ pub fn selfplay_seat(c: &Settings, key: &str) -> Result<Value, String> {
         infoset_merge: truthy(c.get_or("selfplay_infoset_merge", &zero)),
         value_choice: value_choice_keys(c, "selfplay")?,
         budget: budget_keys(c)?,
-    })
+    })?;
+    // valuetags.seat_keys(c): outcome-weighted value targets (docs/az.md 89), the key only when on
+    let vq = value_q_tags(c)?;
+    if !vq.is_empty() {
+        let list = vq.into_iter().map(|(t, v)| Value::from(vec![Value::from(t as i64), Value::from(v)])).collect::<Vec<_>>();
+        seat.as_object_mut().ok_or("internal: a seat that is not a dict")?.insert("value_q_tags".into(), Value::from(list));
+    }
+    Ok(seat)
+}
+
+/// `valuetags.parse(cfg['value_q_tags'])` (docs/az.md 89): 'tag:v,tag:v' -> (tag, v) sorted by tag; '' / missing ->
+/// none. A malformed list, a tag outside 0..=65535, a v outside [0, 1] or a repeated tag is an error (as Python's).
+pub fn value_q_tags(c: &Settings) -> Result<Vec<(u16, f64)>, String> {
+    let text = match c.get("value_q_tags") {
+        None | Some(PyJson::Null) => return Ok(Vec::new()),
+        Some(PyJson::Str(s)) => s.clone(),
+        Some(v) => return Err(format!("value_q_tags {}: a string 'tag:v,tag:v' ('' = off)", v.dumps())),
+    };
+    let mut out: Vec<(u16, f64)> = Vec::new();
+    if text.trim().is_empty() {
+        return Ok(out);
+    }
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        let (t, v) = part.split_once(':').ok_or_else(|| format!("value_q_tags {text:?}: {part:?} is not tag:value_q (e.g. 2:0)"))?;
+        let t: i64 = t.trim().parse().map_err(|_| format!("value_q_tags {text:?}: {part:?} is not tag:value_q (e.g. 2:0)"))?;
+        let v: f64 = v.trim().parse().map_err(|_| format!("value_q_tags {text:?}: {part:?} is not tag:value_q (e.g. 2:0)"))?;
+        if !(0..=0xFFFF).contains(&t) {
+            return Err(format!("value_q_tags {text:?}: {part:?} is not tag:value_q with a tag in 0..65535"));
+        }
+        if !(0.0..=1.0).contains(&v) {
+            return Err(format!("value_q_tags {text:?}: tag {t}'s value_q {v} is not in [0, 1]"));
+        }
+        if out.iter().any(|x| x.0 as i64 == t) {
+            return Err(format!("value_q_tags {text:?}: tag {t} given twice"));
+        }
+        out.push((t as u16, v));
+    }
+    out.sort_by_key(|x| x.0);
+    Ok(out)
 }
 
 /// The evaluation seat of a run's settings, as the seat dict Python builds (`Run.nn_seat(key, sims)`: the
@@ -888,8 +927,9 @@ pub fn eval_lease_cfg(mut m: DriverCfg) -> DriverCfg {
 
 /// The driver's `branch` setting of a run's settings (zero-core `forks.Forks.branch`, docs/az.md 24 and 72): None
 /// while `selfplay_branch` is 0; the uniform rule's {p, moves, temp, differ} or the near-tie rule's {p, rule, eps,
-/// n_min, p_min, q_lo, q_hi}, each value converted as Python's `float()` / `int()` / `bool(int())` do. A setting of
-/// the rule not in play, away from its default, is refused (`forks.check_settings`).
+/// n_min, p_min, q_lo, q_hi} or the kind rule's {p, rule, tags} (docs/az.md 89), each value converted as Python's
+/// `float()` / `int()` / `bool(int())` do. A setting of the rule not in play, away from its default, is refused
+/// (`forks.check_settings`).
 pub fn branch_of(c: &Settings) -> Result<Option<Value>, String> {
     let p = py_float("selfplay_branch", c.get_or_falsy("selfplay_branch", &PyJson::Float(0.0)))?;
     if p <= 0.0 {
@@ -900,14 +940,30 @@ pub fn branch_of(c: &Settings) -> Result<Option<Value>, String> {
     let rule = match c.get_or_falsy("selfplay_branch_rule", &PyJson::Null) {
         PyJson::Null => "uniform".to_string(),
         PyJson::Str(r) => r.clone(),
-        v => return Err(format!("selfplay_branch_rule {}: a string ('uniform' or 'neartie')", v.dumps())),
+        v => return Err(format!("selfplay_branch_rule {}: a string ('uniform', 'neartie' or 'kind')", v.dumps())),
     };
     const UNIFORM: [(&str, f64); 3] = [("selfplay_branch_moves", 3.0), ("selfplay_branch_temp", 2.0), ("selfplay_branch_differ", 0.0)];
     const NEARTIE: [(&str, f64); 5] = [("selfplay_branch_eps", 0.02), ("selfplay_branch_n_min", 4.0), ("selfplay_branch_p_min", 0.02), ("selfplay_branch_q_lo", 0.1), ("selfplay_branch_q_hi", 0.9)];
     let moved = |ks: &[(&str, f64)]| -> Vec<String> { ks.iter().filter(|(k, d)| c.get(k).is_some_and(|v| !eq_num(v, *d))).map(|(k, _)| k.to_string()).collect() };
     let mut b = Map::new();
     b.insert("p".into(), Value::from(p));
+    let tags = branch_tags(c)?;
+    if rule != "kind" && !tags.is_empty() {
+        return Err(format!("selfplay_branch_tags: a setting of selfplay_branch_rule kind (the rule is {rule:?})"));
+    }
     match rule.as_str() {
+        "kind" => {
+            let mut bad = moved(&UNIFORM);
+            bad.extend(moved(&NEARTIE));
+            if !bad.is_empty() {
+                return Err(format!("selfplay_branch_rule kind: {} are the other rules' settings: leave them at their defaults", bad.join(", ")));
+            }
+            if tags.is_empty() {
+                return Err("selfplay_branch_rule kind: selfplay_branch_tags names no decision class".into());
+            }
+            b.insert("rule".into(), Value::from("kind"));
+            b.insert("tags".into(), Value::from(tags.into_iter().map(|t| Value::from(t as i64)).collect::<Vec<_>>()));
+        }
         "neartie" => {
             let bad = moved(&UNIFORM);
             if !bad.is_empty() {
@@ -930,9 +986,35 @@ pub fn branch_of(c: &Settings) -> Result<Option<Value>, String> {
             let d = c.get_or_falsy("selfplay_branch_differ", &PyJson::Int(0));
             b.insert("differ".into(), Value::from(py_int("selfplay_branch_differ", d)? != 0));
         }
-        r => return Err(format!("selfplay_branch_rule {r:?}: one of uniform, neartie")),
+        r => return Err(format!("selfplay_branch_rule {r:?}: one of uniform, neartie, kind")),
     }
     Ok(Some(Value::Object(b)))
+}
+
+/// `forks.parse_tags(cfg['selfplay_branch_tags'])` (docs/az.md 89): '2' / '2,43' -> sorted distinct tags; '' / missing
+/// -> none; anything else an error (as Python's).
+fn branch_tags(c: &Settings) -> Result<Vec<u16>, String> {
+    let text = match c.get("selfplay_branch_tags") {
+        None | Some(PyJson::Null) => return Ok(Vec::new()),
+        Some(PyJson::Str(s)) => s.clone(),
+        Some(v) => return Err(format!("selfplay_branch_tags {}: a string of decision tags ('2', '2,43'; '' = none)", v.dumps())),
+    };
+    let mut out: Vec<u16> = Vec::new();
+    if text.trim().is_empty() {
+        return Ok(out);
+    }
+    for part in text.trim().split(',') {
+        let t: i64 = part.trim().parse().map_err(|_| format!("selfplay_branch_tags {text:?}: {:?} is not a decision tag (an integer)", part.trim()))?;
+        if !(0..=0xFFFF).contains(&t) {
+            return Err(format!("selfplay_branch_tags {text:?}: {t} is not in 0..65535"));
+        }
+        if out.contains(&(t as u16)) {
+            return Err(format!("selfplay_branch_tags {text:?}: {t} given twice"));
+        }
+        out.push(t as u16);
+    }
+    out.sort_unstable();
+    Ok(out)
 }
 
 /// The self-play driver of a Python remote worker for these settings (`remoteplay.Worker._load` with
@@ -1099,6 +1181,48 @@ mod tests {
         let mut d = c.clone();
         d.set("selfplay_branch_q_lo", PyJson::Float(0.95));
         assert!(selfplay_driver_cfg(&d, &info(), 0, 0).unwrap_err().contains("q_lo"));
+    }
+
+    #[test]
+    fn kind_branches_and_value_q_tags_are_the_python_drivers() {
+        // docs/az.md 89: the kind rule as forks.Forks builds it, the tags sorted; refused away from it
+        let mut c = base();
+        c.set("selfplay_branch", PyJson::Float(0.25));
+        c.set("selfplay_branch_rule", PyJson::Str("kind".into()));
+        c.set("selfplay_branch_tags", PyJson::Str(" 43, 2".into()));
+        let want = zero_search::settings::parse_branch(&serde_json::json!({"p": 0.25, "rule": "kind", "tags": [2, 43]})).unwrap();
+        assert_eq!(selfplay_driver_cfg(&c, &info(), 0, 0).unwrap().branch, Some(want));
+        for (k, v, msg) in [("selfplay_branch_tags", PyJson::Str("".into()), "names no decision class"), ("selfplay_branch_tags", PyJson::Str("2,2".into()), "twice"),
+                            ("selfplay_branch_tags", PyJson::Str("x".into()), "not a decision tag"), ("selfplay_branch_tags", PyJson::Int(2), "a string"),
+                            ("selfplay_branch_moves", PyJson::Int(2), "other rules"), ("selfplay_branch_eps", PyJson::Float(0.1), "other rules")] {
+            let mut d = c.clone();
+            d.set(k, v);
+            assert!(selfplay_driver_cfg(&d, &info(), 0, 0).unwrap_err().contains(msg), "{k}: {msg}");
+        }
+        let mut d = c.clone();
+        d.set("selfplay_branch_rule", PyJson::Str("uniform".into()));
+        assert!(selfplay_driver_cfg(&d, &info(), 0, 0).unwrap_err().contains("selfplay_branch_tags"));
+        // value_q_tags: the self-play seat's [[tag, v], ...] sorted; '' or missing: no key (the seat of before)
+        let c = base();
+        assert!(!selfplay_seat(&c, "m").unwrap().as_object().unwrap().contains_key("value_q_tags"));
+        let mut d = c.clone();
+        d.set("value_q_tags", PyJson::Str("".into()));
+        assert_eq!(selfplay_seat(&d, "m").unwrap(), selfplay_seat(&c, "m").unwrap());
+        d.set("value_q_tags", PyJson::Str("7:0.5, 2:0".into()));
+        let s = selfplay_seat(&d, "m").unwrap();
+        assert_eq!(s["value_q_tags"], serde_json::json!([[2, 0.0], [7, 0.5]]));
+        let cfg = selfplay_driver_cfg(&d, &info(), 0, 0).unwrap();
+        match &cfg.seats[0] {
+            zero_search::driver::SeatCfg::Nn(n) => assert_eq!(n.value_q_tags, vec![(2, 0.0), (7, 0.5)]),
+            s => panic!("{s:?}"),
+        }
+        for (v, msg) in [("2:1.5", "[0, 1]"), ("2:0,2:1", "twice"), ("2", "tag:value_q"), ("70000:0", "0..65535")] {
+            d.set("value_q_tags", PyJson::Str(v.into()));
+            assert!(selfplay_seat(&d, "m").unwrap_err().contains(msg), "{v}: {msg}");
+        }
+        // an evaluation seat never carries it
+        d.set("value_q_tags", PyJson::Str("2:0".into()));
+        assert!(!eval_seat(&d, "m", &PyJson::Int(8)).unwrap().as_object().unwrap().contains_key("value_q_tags"));
     }
 
     #[test]

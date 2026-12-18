@@ -572,6 +572,42 @@ merged branches end at a state of their game's, their rows and records carry the
 the same branch points without merge keys play to their end), `neartie_with_gumbel_roots_and_root_floors`,
 `neartie_settings_are_checked`; `settings::tests::branch_starts_and_subsettings`; tests/test_neartie.py.
 
+#### 2.11.2 Kind branches (`branch={'p', 'rule': 'kind', 'tags'}`; `BranchRule::Kind`; MTG Zero's EoE mulligans, 2026-12-17)
+
+A third branch rule (docs/az.md 89 has the why and the run settings). `BranchRule::Kind(tags)` - `tags` the game's
+decision classes (`SearchGame::decision_tag`, at least one, stored sorted, a repeat refused; MTG Zero: 1 +
+`DecisionKind`, the mulligan's keep / mulligan decision 2) - changes the uniform rule of 2.11 in two places:
+
+* **Eligible decisions**: a game's (never a branch's) recording self-play network seat's searched decision that is not
+  minor (as 2.11: fast or full, never a teacher decision, a value choice or a lookahead's decision) whose
+  `decision_tag()` is listed, with at least one root option `b` other than the move played `a` that
+  `SearchGame::branch_alt_ok(a, b)` accepts. Nothing is read from the search's statistics.
+* **The deviation**: exactly one, drawn when the reservoir keeps the decision (from the game's branch stream, after the
+  reservoir's own draw): uniformly among those options `b` (`BranchInfo::alt`). The branch plays it at its first network
+  decision (its branch point) without a search, recorded nowhere - the near-tie rule's deviation (2.11.1), so a kind
+  branch also leaves its game at once and its records start after the deviation. Then normal self-play to the end, its
+  records' z its own outcome. A kind branch never merges (no merge keys are kept or compared, whatever the game's
+  `merge_key`).
+
+Per game, not per decision: a share `p` of the games each spawn one branch at a decision drawn uniformly among their
+eligible ones (the reservoir of 2.11) - the machinery, quotas and records of the other rules, one branch a game at
+most, a branch never branches. (Per eligible decision would make a game with more of them - MTG Zero: a player who took
+mulligans - spawn more branches, and need several branch points a game.) `moves` 1, `temp` 2, `differ` off with this
+rule (others refused; the parser refuses the uniform and near-tie keys with `rule` 'kind' and `tags` with another
+rule). Rows: a branch's `branch` dict carries `alt` (its deviation), `gap` 0, `tag` (the branch point's class),
+`merged` None; games have no `neartie` count; the stats count `branches` and `dev_moves` as ever. Records/2 (2.17): a
+kind branch's record is a one-deviation branch's (its first move after `branch.from` is `alt`, not its game's move) and
+replays with `record::replay_branch` unchanged.
+
+Tests (`driver::tests::kind`): `a_kind_branch_plays_another_option_at_a_listed_class_and_leaves_its_game_alone` (on
+`PickGame` with its classes: the games move for move and record for record their twins without branching; at p 1
+every game branches once at one of its two first picks; the deviation is never the game's move and both other options
+are drawn; nothing recorded at the deviation; its own outcome; no merge although the states have merge keys;
+reproducible across thread / group layouts), `only_the_listed_classes_branch` (class 2 only after the first picks; an
+unknown class spawns nothing and leaves the games byte for byte; tag 0 without the game's classes; p 0.5),
+`kind_branches_count_in_rolling_quotas`, `kind_settings_are_checked`; `neartie::branch_records_replay_to_the_drivers_rows_bit_for_bit`
+(the kind rule on the toy and on `PickGame`); `settings::tests::branch_starts_and_subsettings`; tests/test_kind_branches.py.
+
 ### 2.15 Tail rows, their keys and the row limit (opt-in with `SearchGame::TAILS` / `OPTION_POINTERS`; 2026-11-11)
 
 A game with tail segments (1.4) sends every network row with its tail tokens and, with `OPTION_POINTERS`, its pointer
@@ -2573,6 +2609,26 @@ searches catching ~80% of the target changes (the coin 24%), at a mean chance of
 Code: `driver.rs` (`FullRule`, `UShape`, `prior_uncertainty`, `NnSeat::p_full_rule`, the counters), `driver/worker.rs`
 (`start`, `choose_budget`, `advance_slot`, `decide`'s counters), `settings.rs` (the seat keys), `crates/py` (the stats),
 `crates/worker/src/settings.rs` (the port of `budget.seat_keys`).
+
+### 3.23 Outcome-weighted value targets at chosen decision classes (`value_q_tags`; MTG Zero's EoE mulligans, 2026-12-17)
+
+A network seat's `value_q_tags` (`NnSeat::value_q_tags`; [[tag, v], ...], v in [0, 1], each tag once; absent or empty:
+none, the seat of before; docs/az.md 89 has the why and the run setting) changes the `q` of the records the seat
+makes at a decision whose class (`SearchGame::decision_tag` of the live game) is listed: the decider's row, a teacher
+decision's row, and the value-only rows of the same state (3.6; whatever their `view_target`). At the game's end
+(`worker::emit`, after z and q are labelled as 2.4 says) such a record's q becomes, per seat, `(1 - v) z + v q` in f32 -
+exactly z at v 0, unchanged at v 1. z (the outcome), sc and every other array are untouched. The trainer's value target
+(1 - value_q) z + value_q q is then (1 - value_q v) z + value_q v q at those rows: v scales value_q there, and v 0 is
+the outcome alone at any value_q and warmup. Keeping z the outcome keeps game records (2.17) exact: a record carries the
+q the driver wrote, its replay labels z from the result, so a farm worker's record replays to the driver's own rows.
+Branches (2.11) and chained episodes (2.14) record and label as any game. A seat that records nothing (an evaluation
+seat, `record` false, a driver without `record`) refuses the setting.
+
+Tests (`driver::tests::kind`): `value_q_tags_set_the_value_target_at_the_listed_classes_only` (`PickGame`'s first picks
+listed, value-only rows on: every record but those rows' q equal to the run without it; z unchanged, q = z / the blend /
+q at v 0 / 0.5 / 1; an empty list is off byte for byte), `a_kind_branchs_later_rows_at_a_listed_class_take_the_outcome`,
+`value_q_tags_are_checked`; `settings::tests::value_q_tags_pairs`; tests/test_kind_branches.py (the bindings, the
+records' replay, a rolling run's shards).
 
 ## 4. Bindings and registering a game
 

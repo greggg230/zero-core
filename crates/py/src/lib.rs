@@ -939,7 +939,7 @@ fn driver_settings(seats: &Bound<'_, PyList>, spec: Option<&Bound<'_, PyAny>>, c
 /// `paired`: games 2k and 2k + 1 share every random stream (the deal), `DriverCfg::paired`;
 /// `sparse`: network batches carry each row's non-zero features (`xs_off`, `xs_idx`, `xs_val`,
 /// `n_features`) instead of `x` (`DriverCfg::sparse`, docs/search.md 2.2); `branch` {p, moves, temp, differ} or
-/// {p, rule 'neartie', eps, n_min, p_min, q_lo, q_hi} (2.11.1):
+/// {p, rule 'neartie', eps, n_min, p_min, q_lo, q_hi} (2.11.1) or {p, rule 'kind', tags} (2.11.2):
 /// branched games, `starts` {p, specs}: archive starts (docs/search.md 2.11; None: off).
 #[pyclass(name = "SearchDriver")]
 pub struct PySearchDriver {
@@ -1496,7 +1496,8 @@ fn result_row<'py>(py: Python<'py>, r: &zero_search::driver::GameResult) -> PyRe
         bd.set_item("start", b.start)?;
         if let Some(alt) = b.alt {
             // a near-tie branch (docs/search.md 2.11.1): its runner-up, the Q gap, the branch point's decision tag, and
-            // its decisions to the merge (None: it played to its own end)
+            // its decisions to the merge (None: it played to its own end); a kind branch (2.11.2): its deviation, gap
+            // 0, the branch point's decision tag, merged None
             bd.set_item("alt", alt)?;
             bd.set_item("gap", b.gap)?;
             bd.set_item("tag", b.tag)?;

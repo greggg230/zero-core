@@ -76,7 +76,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import auxtarget as AUX, budget as BU, elo, forks as FK, gamerec as GR, games as G, league as L, package, precision as PR, resign as RS, runctl
+from . import auxtarget as AUX, budget as BU, valuetags as VT, elo, forks as FK, gamerec as GR, games as G, league as L, package, precision as PR, resign as RS, runctl
 from .data import BAD, ShardWriter, TargetStats, Window, WindowCache, batches, shard_format, shard_paths, shard_rows
 from .rows import forward_kw
 from .farm_pool import Refused as PoolRefused
@@ -183,6 +183,10 @@ DEFAULTS = dict(
     train_static=0,
     # value target = (1 - q) z + q root-search estimate, q = value_q * min(1, iter / warmup)
     value_q=0.5, value_q_warmup=5, margin_loss_w=0.5,
+    # outcome-weighted value targets (zero/valuetags.py, docs/az.md 89, docs/search.md 3.23): 'tag:v,...' - the
+    # self-play records at those decision classes (SearchGame::decision_tag; MTG Zero: 1 + DecisionKind, the mulligan
+    # 2) get q = (1 - v) z + v q: their value_q is scaled by v ('2:0': the outcome alone there); '' = off
+    value_q_tags='',
     # evaluation: the yardstick (Elo anchor = 1000): a built-in bot or 'ext:<name>'; 0 random games:
     # no match against the random bot (the reference games below still rate it, unless ref_games 0)
     yardstick='heuristic', eval_games=200, eval_sims=32, eval_random_games=50, eval_every=1, elo_games=100,
@@ -427,6 +431,11 @@ DEFAULTS = dict(
     # (the game's merge_key) ends there with the game's outcome. 'uniform' = the branched games above
     selfplay_branch_rule='uniform', selfplay_branch_eps=0.02, selfplay_branch_n_min=4, selfplay_branch_p_min=0.02,
     selfplay_branch_q_lo=0.1, selfplay_branch_q_hi=0.9,
+    # kind branches (docs/az.md 89, docs/search.md 2.11.2; with selfplay_branch > 0 only): selfplay_branch_rule 'kind'
+    # draws the branch point among the decisions of the classes selfplay_branch_tags ('2' or '2,43': the game's
+    # SearchGame::decision_tag values; MTG Zero: 1 + DecisionKind, the mulligan 2) and the branch plays another option
+    # there (uniform among those branch_alt_ok accepts), then normal self-play with its own outcome
+    selfplay_branch_tags='',
     # ... except a batch-bound machine's (its network batches grow with its games in flight, so a
     # smaller cap only starves it: 'auto' = this machine's driver inferring on CUDA / MPS and every
     # remote worker, whatever its device - docs/az.md 56.1; 'local' | 'remote' | 'all' | 'none'): its
@@ -775,7 +784,7 @@ class Run:
                              cq_prior_w=c.get('cq_prior_w', 1.0),
                              infoset_merge=bool(c.get('selfplay_infoset_merge', 0)),
                              **belief_keys(c, 'selfplay'), **RS.seat_keys(c), **value_choice_keys(c, 'selfplay'),
-                             **BU.seat_keys(c))
+                             **BU.seat_keys(c), **VT.seat_keys(c))
         return G.nn_seat(key, sims, c['c_puct'], chance_k=c['chance_k'], margin_w=c['margin_w'], redet=bool(c['redet']),
                          cq_c_visit=c.get('cq_c_visit', 50.0), cq_c_scale=c.get('cq_c_scale', 1.0),
                          select=c.get('eval_select', 'visits'), select_min_visits=c.get('eval_select_min_visits', 0),
@@ -3134,6 +3143,10 @@ def resolve_config(args, saved):
     # self-play resignation (zero/resign.py): ranges, two-player single-game runs without the league
     RS.check_settings(cfg)
     BU.check_settings(cfg)
+    # outcome-weighted value targets (zero/valuetags.py): the list's form and ranges, single-game runs
+    VT.check_settings(cfg)
+    if isinstance(cfg.get('resolver_cfg'), dict) and VT.parse(cfg['resolver_cfg'].get('value_q_tags', '')):
+        raise SystemExit('resolver_cfg: value_q_tags: single-game runs only (not a co-training resolver)')
     if isinstance(cfg.get('resolver_cfg'), dict) and RS.enabled(cfg['resolver_cfg']):
         raise SystemExit('resolver_cfg: selfplay_resign_t: single-game runs only (not a co-training resolver)')
     for where, cc in (('', cfg), ('resolver_cfg: ', cfg.get('resolver_cfg') if isinstance(cfg.get('resolver_cfg'), dict)

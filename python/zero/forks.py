@@ -18,6 +18,11 @@ played by the self-play driver itself (`DriverCfg::branch`, `DriverCfg::starts`)
   runner-up (one deviation, no sampling), then normal self-play; a branch that reaches a state equivalent to one
   of its game's after the branch point (the game's `merge_key`) ends there with the game's outcome. The uniform
   rule's `selfplay_branch_moves` / `_temp` / `_differ` must stay at their defaults with it.
+* **Kind branches** (`selfplay_branch_rule` 'kind', docs/az.md 89, docs/search.md 2.11.2): the branch point is
+  drawn only among decisions of the classes `selfplay_branch_tags` (the game's `SearchGame::decision_tag`; MTG Zero:
+  1 + DecisionKind, the mulligan '2'); the branch plays another option there, drawn uniformly among those the game's
+  `branch_alt_ok` accepts (one deviation), then normal self-play, its own outcome; it never merges. The other rules'
+  settings must stay at their defaults with it, and `selfplay_branch_tags` must be '' with the other rules.
 * **Archive starts** (`selfplay_archive` = an archive file, '' = off; `selfplay_archive_p` = the share
   of games): a game starts from an archived position instead of a new deal - an entry's `patch`
   merged into the run's spec (MTG Zero: its `start` block: a source game's seed and action prefix,
@@ -43,8 +48,8 @@ FORMAT = 'zero-archive/1'
 MIRROR_NAME = 'archive.json'           # the archive's name in a remote self-play mirror (zero/remoteplay.py)
 KEYS = ('selfplay_branch', 'selfplay_branch_moves', 'selfplay_branch_temp', 'selfplay_branch_differ', 'selfplay_archive',
         'selfplay_archive_p', 'selfplay_branch_rule', 'selfplay_branch_eps', 'selfplay_branch_n_min', 'selfplay_branch_p_min',
-        'selfplay_branch_q_lo', 'selfplay_branch_q_hi')
-RULES = ('uniform', 'neartie')
+        'selfplay_branch_q_lo', 'selfplay_branch_q_hi', 'selfplay_branch_tags')
+RULES = ('uniform', 'neartie', 'kind')
 # the near-tie rule's settings and their defaults (zero.run DEFAULTS; docs/az.md 72), the uniform rule's
 NEARTIE = {'selfplay_branch_eps': 0.02, 'selfplay_branch_n_min': 4, 'selfplay_branch_p_min': 0.02,
            'selfplay_branch_q_lo': 0.1, 'selfplay_branch_q_hi': 0.9}
@@ -57,6 +62,25 @@ def branch_on(cfg):
 
 def rule_of(cfg):
     return str(cfg.get('selfplay_branch_rule', 'uniform') or 'uniform')
+
+
+def parse_tags(text):
+    """`selfplay_branch_tags` '2' / '2,43' -> sorted distinct ints in 0..65535; ValueError otherwise ('' -> [])."""
+    s = str(text or '').strip()
+    if not s:
+        return []
+    out = []
+    for part in s.split(','):
+        try:
+            t = int(part.strip())
+        except ValueError:
+            raise ValueError(f'selfplay_branch_tags {text!r}: {part.strip()!r} is not a decision tag (an integer)') from None
+        if not 0 <= t <= 0xFFFF:
+            raise ValueError(f'selfplay_branch_tags {text!r}: {t} is not in 0..65535')
+        if t in out:
+            raise ValueError(f'selfplay_branch_tags {text!r}: {t} given twice')
+        out.append(t)
+    return sorted(out)
 
 
 def archive_on(cfg):
@@ -105,14 +129,31 @@ def check_settings(cfg, where=''):
     lo, hi = cfg.get('selfplay_branch_q_lo', 0.1), cfg.get('selfplay_branch_q_hi', 0.9)
     if not (_num(lo) and _num(hi) and 0.0 <= lo <= hi <= 1.0):
         raise SystemExit(f'{where}selfplay_branch_q_lo {lo!r} / selfplay_branch_q_hi {hi!r}: 0 <= q_lo <= q_hi <= 1')
+    tg = cfg.get('selfplay_branch_tags', '')
+    if not isinstance(tg, str):
+        raise SystemExit(f"{where}selfplay_branch_tags {tg!r}: a string of decision tags ('2', '2,43'; '' = none)")
+    try:
+        tags = parse_tags(tg)
+    except ValueError as e:
+        raise SystemExit(f'{where}{e}') from None
     if branch_on(cfg):
         # a setting of the rule not in play does nothing: refused, never silently ignored
+        if r == 'kind':
+            bad = [k for k, v in {**UNIFORM, **NEARTIE}.items() if cfg.get(k, v) != v]
+            if bad:
+                raise SystemExit(f'{where}selfplay_branch_rule kind: {", ".join(bad)} are the other rules\' settings (a '
+                                 f'kind branch plays one deviation, another option): leave them at their defaults')
+            if not tags:
+                raise SystemExit(f"{where}selfplay_branch_rule kind: selfplay_branch_tags names no decision class "
+                                 f"(e.g. '2': MTG Zero's mulligan)")
+        elif tags:
+            raise SystemExit(f'{where}selfplay_branch_tags: a setting of selfplay_branch_rule kind (the rule is {r!r})')
         if r == 'neartie':
             bad = [k for k, v in UNIFORM.items() if cfg.get(k, v) != v]
             if bad:
                 raise SystemExit(f'{where}selfplay_branch_rule neartie: {", ".join(bad)} are the uniform rule\'s settings (a '
                                  f'near-tie branch plays one deviation, the runner-up): leave them at their defaults')
-        else:
+        elif r == 'uniform':
             bad = [k for k, v in NEARTIE.items() if cfg.get(k, v) != v]
             if bad:
                 raise SystemExit(f'{where}{", ".join(bad)}: settings of selfplay_branch_rule neartie (the rule is {r!r})')
@@ -203,6 +244,10 @@ class Forks:
                            'p_min': float(cfg.get('selfplay_branch_p_min', 0.02)),
                            'q_lo': float(cfg.get('selfplay_branch_q_lo', 0.1)),
                            'q_hi': float(cfg.get('selfplay_branch_q_hi', 0.9))}
+        elif branch_on(cfg) and rule_of(cfg) == 'kind':
+            # the kind rule (docs/az.md 89): the driver's branch dict with the decision classes alone
+            self.branch = {'p': float(cfg['selfplay_branch']), 'rule': 'kind',
+                           'tags': parse_tags(cfg.get('selfplay_branch_tags', ''))}
         elif branch_on(cfg):
             self.branch = {'p': float(cfg['selfplay_branch']), 'moves': int(cfg.get('selfplay_branch_moves', 3)),
                            'temp': float(cfg.get('selfplay_branch_temp', 2.0)),
@@ -232,6 +277,10 @@ class Forks:
             out.append(f'branch {b["p"]} of the games at near-tie decisions (|Q gap| <= {b["eps"]}, runner-up visits >= '
                        f'{b["n_min"]}, prior >= {b["p_min"]}, Q in [{b["q_lo"]}, {b["q_hi"]}]; the runner-up played, '
                        f'merges back on equal merge keys)')
+        elif self.branch and self.branch.get('rule') == 'kind':
+            b = self.branch
+            out.append(f'branch {b["p"]} of the games at decisions of the classes {b["tags"]} (another option played there, '
+                       f'drawn uniformly)')
         elif self.branch:
             b = self.branch
             out.append(f'branch {b["p"]} of the games ({b["moves"]} deviation moves at most, temperature {b["temp"]}'
@@ -257,6 +306,10 @@ def fingerprint(fk):
         b = fk.branch
         parts.append(f'branch p={b["p"]} rule=neartie eps={b["eps"]} n_min={b["n_min"]} p_min={b["p_min"]} '
                      f'q_lo={b["q_lo"]} q_hi={b["q_hi"]}')
+    elif fk.branch and fk.branch.get('rule') == 'kind':
+        # (the kind rule: a worker of an older checkout reports another fingerprint and is refused)
+        b = fk.branch
+        parts.append(f'branch p={b["p"]} rule=kind tags={",".join(map(str, b["tags"]))}')
     elif fk.branch:
         b = fk.branch
         parts.append(f'branch p={b["p"]} moves={b["moves"]} temp={b["temp"]}' + (' differ' if b['differ'] else ''))
@@ -372,6 +425,11 @@ def summary(acc, fk=None):
                           'decisions_to_merge': round(nt['merge_decisions'] / max(1, nm), 2),
                           'merge_samples': nt['merge_samples'], 'gap': round(nt['gap'] / max(1, nb), 5),
                           'tags': dict(sorted(nt['tags'].items(), key=lambda kv: (-kv[1][0], kv[0])))}
+    if fk is not None and fk.branch and fk.branch.get('rule') == 'kind' and 'neartie' in out:
+        # the kind rule (docs/az.md 89): its branches name their deviation too (counted with the one-deviation tally),
+        # but there is no gate, gap or merge - only the branches and their branch points' decision tags
+        nt = out.pop('neartie')
+        out['kind'] = {'branches': nt['branches'], 'tags': nt['tags']}
     if acc['archive']:
         out['archive'] = dict(sorted(acc['archive'].items()))
     if fk is not None and fk.archive:
@@ -388,6 +446,9 @@ def fmt(s):
     if 'branch' in s:
         b = s['branch']
         line += f"; branch moves {b['played']:.2f} played, first = game's {100 * b['same_first']:.0f}%"
+    if 'kind' in s:
+        k = s['kind']
+        line += f"; kind branches {k['branches']} at tags " + ', '.join(f'{t}: {v[0]}' for t, v in list(k['tags'].items())[:6])
     if 'neartie' in s:
         n = s['neartie']
         tags = ', '.join(f'{t}: {v[0]}' for t, v in list(n['tags'].items())[:6])

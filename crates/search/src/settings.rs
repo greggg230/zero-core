@@ -20,13 +20,15 @@ use crate::driver::{BranchCfg, BranchRule, DriverCfg, NearTie, FullRule, KeyKind
 use crate::lookahead::LookCfg;
 
 /// The settings of a network seat (each `NnSeat` field's key; docs/search.md 3).
-pub const SEAT_KEYS: &[&str] = &["key", "sims", "c_puct", "selfplay", "alpha", "eps", "temp_moves", "sims_fast", "sims_minor", "p_full", "chance_k", "margin_w", "redet", "policy_target", "cq_c_visit", "cq_c_scale", "select", "select_min_visits", "select_c_visit", "select_c_scale", "record", "root_min_visits", "root_min_visits_max_actions", "leaf_value_view", "view_samples", "view_sample_target", "belief_tilt", "belief_clip", "belief_mix", "belief_fast", "belief_tilts", "root_search", "gumbel_m", "gumbel_scale", "gumbel_c_visit", "gumbel_c_scale", "lookahead", "eval_cache", "resign_t", "resign_k", "resign_noresign", "cq_prior_w", "infoset_merge", "value_choice_worlds", "value_choice_temp", "p_full_rule", "p_full_floor", "p_full_shape", "p_full_u_mean"];
+pub const SEAT_KEYS: &[&str] = &["key", "sims", "c_puct", "selfplay", "alpha", "eps", "temp_moves", "sims_fast", "sims_minor", "p_full", "chance_k", "margin_w", "redet", "policy_target", "cq_c_visit", "cq_c_scale", "select", "select_min_visits", "select_c_visit", "select_c_scale", "record", "root_min_visits", "root_min_visits_max_actions", "leaf_value_view", "view_samples", "view_sample_target", "belief_tilt", "belief_clip", "belief_mix", "belief_fast", "belief_tilts", "root_search", "gumbel_m", "gumbel_scale", "gumbel_c_visit", "gumbel_c_scale", "lookahead", "eval_cache", "resign_t", "resign_k", "resign_noresign", "cq_prior_w", "infoset_merge", "value_choice_worlds", "value_choice_temp", "p_full_rule", "p_full_floor", "p_full_shape", "p_full_u_mean", "value_q_tags"];
 
 /// The settings of a branch (docs/search.md 2.11) and of archive starts.
-pub const BRANCH_KEYS: &[&str] = &["p", "moves", "temp", "differ", "rule", "eps", "n_min", "p_min", "q_lo", "q_hi"];
+pub const BRANCH_KEYS: &[&str] = &["p", "moves", "temp", "differ", "rule", "eps", "n_min", "p_min", "q_lo", "q_hi", "tags"];
 /// The near-tie rule's settings (docs/search.md 2.11.1), and the uniform rule's (refused with the other rule).
 const NEARTIE_KEYS: &[&str] = &["eps", "n_min", "p_min", "q_lo", "q_hi"];
 const UNIFORM_KEYS: &[&str] = &["moves", "temp", "differ"];
+/// The kind rule's own settings (docs/search.md 2.11.2).
+const KIND_KEYS: &[&str] = &["tags"];
 pub const STARTS_KEYS: &[&str] = &["p", "specs"];
 
 /// The value of `k` in `d`: None when missing or null (the setting's default).
@@ -137,12 +139,13 @@ pub fn key_index(keys: &mut Vec<(String, KeyKind)>, name: &str, kind: KeyKind) -
 
 /// `branch` {p, moves, temp, differ} (docs/search.md 2.11; another key is an error), or with `rule` 'neartie'
 /// {p, rule, eps, n_min, p_min, q_lo, q_hi} (2.11.1: the near-tie rule; a uniform rule's setting given with it is an
-/// error, and a near-tie setting without it). `rule` 'uniform' (or missing / null) is the uniform rule.
+/// error, and a near-tie setting without it), or with `rule` 'kind' {p, rule, tags} (2.11.2: tags a list of decision
+/// classes, at least one; stored sorted, a repeat refused). `rule` 'uniform' (or missing / null) is the uniform rule.
 pub fn parse_branch(v: &Value) -> Result<BranchCfg, String> {
     let d = object("branch", v)?;
     for k in d.keys() {
         if !BRANCH_KEYS.contains(&k.as_str()) {
-            return Err(format!("branch: unknown key {k:?} (p, moves, temp, differ; rule, eps, n_min, p_min, q_lo, q_hi)"));
+            return Err(format!("branch: unknown key {k:?} (p, moves, temp, differ; rule, eps, n_min, p_min, q_lo, q_hi; tags)"));
         }
     }
     let p = f64_of("branch p", d.get("p").ok_or("branch: p (the share of games that branch) is required")?)?;
@@ -153,6 +156,9 @@ pub fn parse_branch(v: &Value) -> Result<BranchCfg, String> {
             if !bad.is_empty() {
                 return Err(format!("branch: {bad:?} are settings of the near-tie rule (rule 'neartie'), not of the uniform rule"));
             }
+            if !given(KIND_KEYS).is_empty() {
+                return Err("branch: tags is a setting of the kind rule (rule 'kind'), not of the uniform rule".into());
+            }
             BranchCfg { p, moves: get_u32(d, "moves", 3)?, temp: get_f64(d, "temp", 2.0)?, differ: flag(d, "differ", false), rule: BranchRule::Uniform }
         }
         "neartie" => {
@@ -160,14 +166,58 @@ pub fn parse_branch(v: &Value) -> Result<BranchCfg, String> {
             if !bad.is_empty() {
                 return Err(format!("branch rule neartie: {bad:?} are the uniform rule's settings (a near-tie branch plays one deviation, the runner-up)"));
             }
+            if !given(KIND_KEYS).is_empty() {
+                return Err("branch rule neartie: tags is a setting of the kind rule (rule 'kind')".into());
+            }
             let z = NearTie::default();
             let nt = NearTie { eps: get_f64(d, "eps", z.eps)?, n_min: get_u32(d, "n_min", z.n_min)?, p_min: get_f64(d, "p_min", z.p_min)?, q_lo: get_f64(d, "q_lo", z.q_lo)?, q_hi: get_f64(d, "q_hi", z.q_hi)? };
             BranchCfg { p, moves: 1, temp: 2.0, differ: false, rule: BranchRule::NearTie(nt) }
         }
-        r => return Err(format!("branch rule {r:?}: 'uniform' or 'neartie'")),
+        "kind" => {
+            let mut bad = given(UNIFORM_KEYS);
+            bad.extend(given(NEARTIE_KEYS));
+            if !bad.is_empty() {
+                return Err(format!("branch rule kind: {bad:?} are other rules' settings (a kind branch plays one deviation, another option drawn uniformly)"));
+            }
+            let mut tags = tag_list("branch tags", d.get("tags").ok_or("branch rule kind: tags (the decision classes that branch) is required")?)?;
+            let n = tags.len();
+            tags.sort_unstable();
+            tags.dedup();
+            if tags.len() != n {
+                return Err("branch rule kind: a tag listed twice".into());
+            }
+            BranchCfg { p, moves: 1, temp: 2.0, differ: false, rule: BranchRule::Kind(tags) }
+        }
+        r => return Err(format!("branch rule {r:?}: 'uniform', 'neartie' or 'kind'")),
     };
     b.check()?;
     Ok(b)
+}
+
+/// A list of decision classes (`SearchGame::decision_tag`: integers 0..=65535).
+fn tag_list(what: &str, v: &Value) -> Result<Vec<u16>, String> {
+    let a = v.as_array().ok_or_else(|| format!("{what}: a list of decision tags (integers 0..=65535), not {}", kind(v)))?;
+    a.iter().map(|x| x.as_u64().filter(|&t| t <= u16::MAX as u64).map(|t| t as u16).ok_or_else(|| format!("{what}: {x} is not a decision tag (an integer 0..=65535)"))).collect()
+}
+
+/// A seat's `value_q_tags` (docs/search.md 3.23): a list of [tag, v] pairs -> sorted by tag (a repeat refused, every v
+/// in [0, 1]).
+fn value_q_tags(v: &Value) -> Result<Vec<(u16, f32)>, String> {
+    let what = "value_q_tags: a list of [decision tag, value_q] pairs";
+    let a = v.as_array().ok_or_else(|| format!("{what}, not {}", kind(v)))?;
+    let mut out = Vec::with_capacity(a.len());
+    for e in a {
+        match e.as_array().map(|x| x.as_slice()) {
+            Some([t, q]) => {
+                let t = t.as_u64().filter(|&t| t <= u16::MAX as u64).ok_or_else(|| format!("{what}: {t} is not a decision tag (an integer 0..=65535)"))?;
+                out.push((t as u16, f64_of("value_q_tags value_q", q)? as f32));
+            }
+            _ => return Err(format!("{what} ({e} is not a pair)")),
+        }
+    }
+    out.sort_by_key(|x| x.0);
+    NnSeat::check_value_q_tags(&out)?;
+    Ok(out)
 }
 
 /// `starts` {p, specs: [[id, spec JSON or object], ...]} (docs/search.md 2.11).
@@ -318,6 +368,8 @@ pub fn parse_seat(v: &Value, keys: &mut Vec<(String, KeyKind)>) -> Result<SeatCf
         value_choice_temp: get_f64(d, "value_choice_temp", 0.0)?,
         // the playout cap's rule (docs/search.md 3.21; absent: the random coin of before; checked by the driver)
         p_full_rule,
+        // outcome-weighted value targets at chosen decision classes (docs/search.md 3.23; absent: none)
+        value_q_tags: opt(d, "value_q_tags").map(value_q_tags).transpose()?.unwrap_or_default(),
     }))
 }
 
@@ -395,6 +447,21 @@ mod tests {
     }
 
     #[test]
+    fn value_q_tags_pairs() {
+        // [tag, v] pairs, sorted by tag; null / absent: none (docs/search.md 3.23)
+        assert_eq!(nn(json!({"value_q_tags": [[7, 0.5], [2, 0]]})).unwrap().value_q_tags, vec![(2, 0.0), (7, 0.5)]);
+        assert_eq!(nn(json!({"value_q_tags": null})).unwrap(), NnSeat::eval(0, 100));
+        assert_eq!(nn(json!({"value_q_tags": []})).unwrap(), NnSeat::eval(0, 100));
+        assert!(nn(json!({"value_q_tags": [[2, 1.5]]})).unwrap_err().contains("[0, 1]"));
+        assert!(nn(json!({"value_q_tags": [[2, 0], [2, 1]]})).unwrap_err().contains("once"));
+        assert!(nn(json!({"value_q_tags": [[2]]})).unwrap_err().contains("pair"));
+        assert!(nn(json!({"value_q_tags": {"2": 0}})).unwrap_err().contains("pairs"));
+        assert!(nn(json!({"value_q_tags": [[-1, 0]]})).unwrap_err().contains("decision tag"));
+        let s = NnSeat { value_q_tags: vec![(2, 0.0), (7, 0.5)], ..NnSeat::eval(0, 1) };
+        assert_eq!((s.value_q_of(2), s.value_q_of(7), s.value_q_of(3)), (Some(0.0), Some(0.5), None));
+    }
+
+    #[test]
     fn python_value_rules() {
         // a boolean is an integer / a float; a float is not an integer; flags are truthy
         let s = nn(json!({"sims": true, "c_puct": false, "selfplay": "yes", "redet": 0, "record": [], "alpha": 1})).unwrap();
@@ -444,6 +511,17 @@ mod tests {
         assert!(parse_branch(&json!({"p": 0.2, "rule": "neartie", "q_lo": 0.8, "q_hi": 0.2})).unwrap_err().contains("q_lo"));
         assert!(parse_branch(&json!({"p": 0.2, "rule": "neartie", "eps": -0.1})).unwrap_err().contains("eps"));
         assert!(parse_branch(&json!({"p": 0.2, "rule": "neartie", "p_min": 1.5})).unwrap_err().contains("p_min"));
+        // the kind rule (docs/search.md 2.11.2): its tags sorted, required, a repeat or another rule's setting refused
+        let b = parse_branch(&json!({"p": 0.3, "rule": "kind", "tags": [5, 2]})).unwrap();
+        assert_eq!(b, BranchCfg { p: 0.3, moves: 1, temp: 2.0, differ: false, rule: BranchRule::Kind(vec![2, 5]) });
+        assert!(parse_branch(&json!({"p": 0.3, "rule": "kind"})).unwrap_err().contains("tags"));
+        assert!(parse_branch(&json!({"p": 0.3, "rule": "kind", "tags": []})).unwrap_err().contains("empty"));
+        assert!(parse_branch(&json!({"p": 0.3, "rule": "kind", "tags": [2, 2]})).unwrap_err().contains("twice"));
+        assert!(parse_branch(&json!({"p": 0.3, "rule": "kind", "tags": [70000]})).unwrap_err().contains("decision tag"));
+        assert!(parse_branch(&json!({"p": 0.3, "rule": "kind", "tags": [2], "moves": 1})).unwrap_err().contains("other rules"));
+        assert!(parse_branch(&json!({"p": 0.3, "rule": "kind", "tags": [2], "eps": 0.1})).unwrap_err().contains("other rules"));
+        assert!(parse_branch(&json!({"p": 0.3, "tags": [2]})).unwrap_err().contains("kind rule"));
+        assert!(parse_branch(&json!({"p": 0.3, "rule": "neartie", "tags": [2]})).unwrap_err().contains("kind rule"));
         let s = parse_starts(&json!({"p": 1, "specs": [["a", "{\"x\": 1}"], ["b", {"y": 2}]]})).unwrap();
         assert_eq!(s.specs, vec![("a".to_string(), "{\"x\": 1}".to_string()), ("b".into(), "{\"y\":2}".into())]);
         let t = nn(json!({"belief_tilts": {"deck": 1, "belief": 0.5}, "select": "cq", "select_c_scale": 0.3, "cq_c_scale": 2})).unwrap();

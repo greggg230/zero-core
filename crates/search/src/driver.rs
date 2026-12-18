@@ -603,12 +603,37 @@ pub struct NnSeat {
     /// How the playout cap picks its full searches (docs/search.md 3.21; `FullRule::Random`, the default: a coin of
     /// probability `p_full`). Only with `sims_fast`.
     pub p_full_rule: FullRule,
+    /// Outcome-weighted value targets at chosen decision classes (docs/search.md 3.23; empty, the default: none):
+    /// (a `SearchGame::decision_tag`, v in [0, 1]), sorted by tag, each tag once. Every record this seat makes at a
+    /// decision of a listed class (its own row, a teacher decision's, the value-only rows of the same state) gets
+    /// `q` = (1 - v) z + v q at the game's end (z, the outcome, unchanged), so the trainer's (1 - value_q) z +
+    /// value_q q is (1 - value_q v) z + value_q v q there: v scales value_q. v 0: q = z, the outcome alone; v 1: as
+    /// without. A recording self-play seat's setting.
+    pub value_q_tags: Vec<(u16, f32)>,
 }
 
 impl NnSeat {
     /// Evaluation seat defaults.
     pub fn eval(key: u16, sims: u32) -> NnSeat {
-        NnSeat { key, sims, c_puct: 1.0, selfplay: false, alpha: 0.3, eps: 0.25, temp_moves: 30, sims_fast: None, p_full: 1.0, sims_minor: None, chance_k: 0, margin_w: 0.0, redet: true, policy_target: PolicyTarget::Visits, select: Select::Visits, record: true, root_min_visits: 0, root_min_visits_max_actions: 4, leaf_value_view: LeafView::Mover, view_samples: 0.0, view_target: ViewTarget::NextQ, belief_tilt: 0.0, belief_clip: BELIEF_CLIP, belief_mix: 0.0, belief_fast: false, belief_tilts: Vec::new(), root_search: RootSearch::Puct, look: None, eval_cache: 0, resign_t: 0.0, resign_k: 5, resign_noresign: 0.1, infoset_merge: false, value_choice_worlds: 0, value_choice_temp: 0.0, p_full_rule: FullRule::Random }
+        NnSeat { key, sims, c_puct: 1.0, selfplay: false, alpha: 0.3, eps: 0.25, temp_moves: 30, sims_fast: None, p_full: 1.0, sims_minor: None, chance_k: 0, margin_w: 0.0, redet: true, policy_target: PolicyTarget::Visits, select: Select::Visits, record: true, root_min_visits: 0, root_min_visits_max_actions: 4, leaf_value_view: LeafView::Mover, view_samples: 0.0, view_target: ViewTarget::NextQ, belief_tilt: 0.0, belief_clip: BELIEF_CLIP, belief_mix: 0.0, belief_fast: false, belief_tilts: Vec::new(), root_search: RootSearch::Puct, look: None, eval_cache: 0, resign_t: 0.0, resign_k: 5, resign_noresign: 0.1, infoset_merge: false, value_choice_worlds: 0, value_choice_temp: 0.0, p_full_rule: FullRule::Random, value_q_tags: Vec::new() }
+    }
+
+    /// The value target's v of a record at a decision of class `tag` (`value_q_tags`), None for a class not listed.
+    pub fn value_q_of(&self, tag: u16) -> Option<f32> {
+        self.value_q_tags.binary_search_by_key(&tag, |t| t.0).ok().map(|i| self.value_q_tags[i].1)
+    }
+
+    /// `value_q_tags`' check (`parse_seat`, `Driver::new`): sorted by tag, each once, every v finite in [0, 1].
+    pub fn check_value_q_tags(t: &[(u16, f32)]) -> Result<(), String> {
+        for (k, &(tag, v)) in t.iter().enumerate() {
+            if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                return Err(format!("value_q_tags: tag {tag}'s value_q {v} is not in [0, 1]"));
+            }
+            if k > 0 && t[k - 1].0 >= tag {
+                return Err(format!("value_q_tags: tag {tag} listed twice or out of order (each tag once, sorted)"));
+            }
+        }
+        Ok(())
     }
 
     /// The value choice's settings' check (`Driver::new`; the bindings' messages): worlds at most
@@ -757,13 +782,17 @@ pub struct BranchCfg {
     pub rule: BranchRule,
 }
 
-/// A branch rule (`BranchCfg::rule`, docs/search.md 2.11 / 2.11.1).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A branch rule (`BranchCfg::rule`, docs/search.md 2.11 / 2.11.1 / 2.11.2).
+#[derive(Clone, Debug, PartialEq)]
 pub enum BranchRule {
     /// A uniformly drawn eligible decision, 1..=moves deviation moves sampled from the priors (2.11).
     Uniform,
     /// Near-tie decisions only, exactly one deviation: the runner-up (2.11.1, `NearTie`).
     NearTie(NearTie),
+    /// Decisions of the listed classes only (`SearchGame::decision_tag`; sorted, each once, at least one), exactly
+    /// one deviation: an option other than the game's move, drawn uniformly among those `SearchGame::branch_alt_ok`
+    /// accepts (2.11.2; MTG Zero: the mulligan, so that self-play sees what a mulligan's hand is worth).
+    Kind(Vec<u16>),
 }
 
 /// The near-tie gate (`BranchRule::NearTie`, docs/search.md 2.11.1). At a recording self-play seat's full
@@ -838,6 +867,20 @@ impl BranchCfg {
         if !(self.temp.is_finite() && self.temp > 0.0) {
             return Err(format!("branch temp {}: a temperature > 0", self.temp));
         }
+        if let BranchRule::Kind(tags) = &self.rule {
+            if tags.is_empty() {
+                return Err("branch rule kind: tags (the decision classes that branch) is empty".into());
+            }
+            if tags.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(format!("branch rule kind: tags {tags:?} - each tag once, sorted"));
+            }
+            if self.moves != 1 || self.temp != 2.0 || self.differ {
+                return Err(format!(
+                    "branch rule kind: one deviation move, another option drawn uniformly (moves {}, temp {}, differ {} - leave moves 1, temp 2, differ off; they are the uniform rule's)",
+                    self.moves, self.temp, self.differ
+                ));
+            }
+        }
         if let BranchRule::NearTie(nt) = &self.rule {
             nt.check()?;
             // (a near-tie branch plays exactly one deviation, the runner-up: the uniform rule's settings do nothing)
@@ -851,12 +894,25 @@ impl BranchCfg {
         Ok(())
     }
 
-    /// The near-tie gate, None for the uniform rule.
+    /// The near-tie gate, None for the other rules.
     pub fn neartie(&self) -> Option<&NearTie> {
         match &self.rule {
             BranchRule::NearTie(nt) => Some(nt),
-            BranchRule::Uniform => None,
+            BranchRule::Uniform | BranchRule::Kind(_) => None,
         }
+    }
+
+    /// The kind rule's decision classes (docs/search.md 2.11.2), None for the other rules.
+    pub fn kinds(&self) -> Option<&[u16]> {
+        match &self.rule {
+            BranchRule::Kind(t) => Some(t),
+            BranchRule::Uniform | BranchRule::NearTie(_) => None,
+        }
+    }
+
+    /// A rule whose branch plays one deviation named at its branch point (`BranchInfo::alt`): near-tie and kind.
+    pub fn one_alt(&self) -> bool {
+        !matches!(self.rule, BranchRule::Uniform)
     }
 }
 
@@ -907,7 +963,9 @@ pub struct BranchInfo {
     /// A near-tie branch (`BranchRule::NearTie`, docs/search.md 2.11.1; all None / 0 for the uniform rule): the
     /// runner-up it played (`alt`), the Q gap |Q(a) - Q(alt)| at the branch point, the branch point's
     /// `SearchGame::decision_tag`, and - when it merged back into its game - the branch's searched decisions after
-    /// its deviation before the merge (`merged`; its records then carry the game's outcome).
+    /// its deviation before the merge (`merged`; its records then carry the game's outcome). A kind branch
+    /// (`BranchRule::Kind`, 2.11.2): `alt` the option it played, `tag` the branch point's class, `gap` 0, `merged`
+    /// None (it never merges).
     pub alt: Option<u16>,
     pub gap: f64,
     pub tag: u16,
@@ -1865,6 +1923,7 @@ struct Parked<G: SearchGame> {
     n: usize,
     records: Vec<ParkedRecord>,
     rq: Vec<Option<[f64; MAX_SEATS]>>,
+    rv: Vec<(u32, f32)>,
     steps: u64,
     decisions: u32,
     ext_moves: u32,
@@ -2063,6 +2122,9 @@ struct Slot<G: SearchGame> {
     /// `records`.
     pub(crate) pdedup: crate::tail::PrefixDedup,
     rq: Vec<Option<[f64; MAX_SEATS]>>,
+    /// The records at a decision of a class the seat lists in `NnSeat::value_q_tags` (docs/search.md 3.23): (record
+    /// index, v), in record order; empty without the setting.
+    rv: Vec<(u32, f32)>,
     /// Value-only records waiting for their observer's next search (`ViewTarget::NextQ`):
     /// (record index, observer seat).
     view_wait: Vec<(u32, u8)>,
@@ -2173,6 +2235,7 @@ impl<G: SearchGame> Slot<G> {
             records: Vec::new(),
             pdedup: crate::tail::PrefixDedup::new(G::TAILS, G::PREFIX_SEGS),
             rq: Vec::new(),
+            rv: Vec::new(),
             view_wait: Vec::new(),
             pending: None,
             ext_payload: None,
@@ -2734,6 +2797,12 @@ impl<G: SearchGame> Driver<G> {
                         }
                     }
                     NnSeat::check_value_choice(n.value_choice_worlds, n.value_choice_temp)?;
+                    // outcome-weighted value targets (docs/search.md 3.23): a recording self-play seat's (a setting that
+                    // does nothing is an error)
+                    NnSeat::check_value_q_tags(&n.value_q_tags)?;
+                    if !n.value_q_tags.is_empty() && !(cfg.record && n.selfplay && n.record) {
+                        return Err("value_q_tags: a recording self-play seat's setting (this seat records nothing)".into());
+                    }
                     if n.value_choice_worlds > 0 && n.look.is_some() {
                         return Err("value_choice_worlds: not built for a lookahead seat (the lookahead decides every decision)".into());
                     }
@@ -3350,7 +3419,7 @@ impl<G: SearchGame> Driver<G> {
         let records: Vec<Held> = p.records.into_iter().map(|r| Held::pack(r.unpark())).collect();
         let cfg = &self.sh.cfg;
         let mut samples = Vec::new();
-        let row = catch_unwind(AssertUnwindSafe(|| worker::emit(cfg.record, self.sh.sample_rows.load(Ordering::Relaxed), &p.game, true, done, records, p.rq, &mut samples)))
+        let row = catch_unwind(AssertUnwindSafe(|| worker::emit(cfg.record, self.sh.sample_rows.load(Ordering::Relaxed), &p.game, true, done, records, p.rq, &p.rv, &mut samples)))
             .map_err(|pn| format!("game {gid} (driver seed {seed}): its outcome after resolve panicked: {}", worker::panic_msg(pn)))?;
         self.results.push(row);
         self.samples.append(&mut samples);

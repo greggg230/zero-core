@@ -52,7 +52,7 @@ def test_the_bindings_play_neartie_branches():
     ({'p': 0.5, 'rule': 'neartie', 'moves': 1}, "uniform rule's settings"),
     ({'p': 0.5, 'rule': 'neartie', 'temp': 2.0}, "uniform rule's settings"),
     ({'p': 0.5, 'eps': 0.1}, 'near-tie rule'),
-    ({'p': 0.5, 'rule': 'best'}, "'uniform' or 'neartie'"),
+    ({'p': 0.5, 'rule': 'best'}, "'uniform', 'neartie' or 'kind'"),
     ({'p': 0.5, 'rule': 'neartie', 'n_min': 0}, 'n_min'),
     ({'p': 0.5, 'rule': 'neartie', 'q_lo': 0.9, 'q_hi': 0.1}, 'q_lo'),
 ])

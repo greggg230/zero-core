@@ -177,7 +177,7 @@ def nn_seat(key='m', sims=64, c_puct=1.0, selfplay=False, alpha=0.3, eps=0.25, t
             belief_tilts=None, root_search='puct', gumbel_m=16, gumbel_scale=1.0, gumbel_c_visit=None, gumbel_c_scale=None,
             eval_cache=0, resign_t=0.0, resign_k=5, resign_noresign=0.1, cq_prior_w=1.0, infoset_merge=False,
             value_choice_worlds=0, value_choice_temp=0.0, p_full_rule='random', p_full_floor=0.05, p_full_shape='linear',
-            p_full_u_mean=None):
+            p_full_u_mean=None, value_q_tags=None):
     """A network seat dict. policy_target: training target of its recorded decisions, 'visits'
     (the root visit distribution) | 'cq' (Gumbel AlphaZero's completed-Q target with cq_c_visit,
     cq_c_scale; docs/search.md 3.1). sims_minor: simulations of the game's minor decisions
@@ -219,7 +219,9 @@ def nn_seat(key='m', sims=64, c_puct=1.0, selfplay=False, alpha=0.3, eps=0.25, t
     p_full_rule: how the playout cap picks its full searches (docs/search.md 3.21): 'random' (no keys, the seat of
     before: a coin of probability p_full) | 'prior_uncertainty' (full with probability min(1, p_full_floor + (p_full -
     p_full_floor) g(u) / p_full_u_mean), u = 1 - max of the root's priors, g the p_full_shape 'linear' | 'sqrt' |
-    'square'; zero/budget.py)."""
+    'square'; zero/budget.py). value_q_tags: outcome-weighted value targets (docs/search.md 3.23; zero/valuetags.py):
+    [[tag, v], ...] - the records at those decision classes train on (1 - v) z + v q; a self-play seat's (None / []:
+    no key, the seat of before)."""
     from .mcts import (check_belief, check_belief_tilts, check_cq_prior_w, check_leaf_view, check_merge, check_root_min,
                        check_root_search, check_select, check_select_transform, select_transform)
     check_select(select, select_min_visits)
@@ -290,6 +292,10 @@ def nn_seat(key='m', sims=64, c_puct=1.0, selfplay=False, alpha=0.3, eps=0.25, t
     if p_full_rule != 'random':
         d.update(p_full_rule=p_full_rule, p_full_floor=float(p_full_floor), p_full_shape=p_full_shape,
                  p_full_u_mean=float(p_full_u_mean))
+    if value_q_tags:
+        if not selfplay:
+            raise ValueError('value_q_tags: a self-play seat only (evaluations record nothing)')
+        d['value_q_tags'] = [[int(t), float(v)] for t, v in sorted(value_q_tags)]
     return d
 
 

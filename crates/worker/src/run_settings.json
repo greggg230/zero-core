@@ -342,6 +342,10 @@
    "class": "trainer",
    "why": "training targets"
   },
+  "value_q_tags": {
+   "class": "play",
+   "why": "outcome-weighted value targets at chosen decision classes: the self-play seat's value_q_tags, written into the records' q by the driver (settings.rs value_q_tags; docs/az.md 89, docs/search.md 3.23)"
+  },
   "margin_loss_w": {
    "class": "trainer",
    "why": "training loss"
@@ -776,6 +780,10 @@
   "selfplay_branch_q_hi": {
    "class": "play",
    "why": "a setting of selfplay_branch (settings.rs branch_of; inert while it is off)"
+  },
+  "selfplay_branch_tags": {
+   "class": "play",
+   "why": "a setting of selfplay_branch, the kind rule's decision classes (settings.rs branch_of; inert while it is off; docs/az.md 89)"
   },
   "selfplay_archive_p": {
    "class": "param",

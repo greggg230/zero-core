@@ -312,10 +312,11 @@ fn replay_all<G: SearchGame>(rows: &Rows, spec: &str) -> (usize, usize, Vec<(ser
 #[test]
 fn branch_records_replay_to_the_drivers_rows_bit_for_bit() {
     let uniform = |p| BranchCfg { p, moves: 3, temp: 2.0, differ: false, rule: BranchRule::Uniform };
-    // the toy (no merge key): both rules
-    for rule in [uniform(0.5).rule, BranchRule::NearTie(loose())] {
+    // the toy (no merge key): the three rules (the kind rule at the toy's one decision class, 0: docs/search.md 2.11.2)
+    for rule in [uniform(0.5).rule, BranchRule::NearTie(loose()), BranchRule::Kind(vec![0])] {
         let mut c = nt_cfg(1, 0.5, loose(), "{}");
-        c.branch = Some(BranchCfg { rule, ..if rule == BranchRule::Uniform { uniform(0.5) } else { c.branch.clone().unwrap() } });
+        let base = if rule == BranchRule::Uniform { uniform(0.5) } else { c.branch.clone().unwrap() };
+        c.branch = Some(BranchCfg { rule: rule.clone(), ..base });
         let rows = traced::<ToyGame>(c, 30);
         let (nb, nm, _) = replay_all::<ToyGame>(&rows, "{}");
         assert!(nb >= 5 && nm == 0, "{rule:?}: {nb} branches");
@@ -329,6 +330,12 @@ fn branch_records_replay_to_the_drivers_rows_bit_for_bit() {
     c.branch = Some(uniform(1.0));
     let (nbu, nmu, _) = replay_all::<PickGame>(&traced::<PickGame>(c, 30), spec);
     assert!(nbu >= 10 && nmu == 0, "uniform branches never merge");
+    // kind branches at the first picks (PickGame's class 1) replay too, and never merge although the states have keys
+    let tspec = r#"{"turns": 8, "keys": true, "tags": true}"#;
+    let mut c = nt_cfg(1, 1.0, loose(), tspec);
+    c.branch = Some(BranchCfg { rule: BranchRule::Kind(vec![1]), ..c.branch.clone().unwrap() });
+    let (nbk, nmk, _) = replay_all::<PickGame>(&traced::<PickGame>(c, 30), tspec);
+    assert!(nbk >= 10 && nmk == 0, "kind branches: {nmk} of {nbk} merged");
     // tampered branch records are refused
     use crate::record::replay_branch;
     let sp = PickGame::parse_spec(spec).unwrap();

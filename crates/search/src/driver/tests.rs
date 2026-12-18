@@ -4949,6 +4949,8 @@ mod chain;
 mod budget;
 // near-tie branches (docs/search.md 2.11.1)
 mod neartie;
+// kind branches and outcome-weighted value targets (docs/search.md 2.11.2, 3.23)
+mod kind;
 
 // ---------------------------------------------------------------- reuse by the observation (docs/search.md 3.18)
 
