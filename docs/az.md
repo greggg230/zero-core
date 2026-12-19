@@ -11320,15 +11320,15 @@ on the root decider's own view; value-only samples (16.2) train the value head o
 * **The declaration**: `GamePackage(..., hidden_info=[game, ...])` names the package's games of hidden information (the
   resolved names: every layout revision's). Default none: every game counts as perfect information, where 'mover' is the
   cheaper equivalent (a leaf's decider sees the whole state too) and stays the default.
-* **New runs** (`zero.run.hidden_info_defaults`, inside `resolve_config`): a run without a recorded config.json -
-  a first start, `fork_run`'s new-network form (its config holds only the game), `zero.farm_h2h --preset` - of a
-  declared game gets `HIDDEN_INFO_DEFAULTS`: `selfplay_leaf_value_view` 'root', `eval_leaf_value_view` 'root',
+* **New runs** (`zero.run.hidden_info_defaults`, inside `resolve_config`): a run without a config.json - its first
+  start, also `fork_run`'s new-network form (which writes none) - of a declared game gets `HIDDEN_INFO_DEFAULTS`: `selfplay_leaf_value_view` 'root', `eval_leaf_value_view` 'root',
   `selfplay_view_samples` 0.5 (`view_sample_target` stays 'next_q'): MTG Zero's Delver line's values since 2026-10-29
   (section 16; its ENGINE.md 67). Flags given now and the run's preset win, key by key; the values are recorded in the
   run's config.json like every setting.
-* **Recorded runs keep what they recorded.** A config.json written by zero.run holds every setting (`iters` among them,
-  `RECORDED_KEY`): such a run resumes, restarts and re-pins with exactly its recorded leaf values - 'mover' stays
-  'mover' - and a key it lacks (a run made before section 16) stays DEFAULTS' 'mover' / 0, the value it played with.
+* **Recorded runs keep what they recorded.** A run config (any config.json; zero.run's hold every setting) keeps its
+  values: such a run resumes, restarts and re-pins with exactly its recorded leaf values - 'mover' stays 'mover' - and a
+  key a config lacks (a run made before section 16, a hand-written config, `zero.farm_h2h --preset`'s settings) stays
+  DEFAULTS' 'mover' / 0, the value it played with and what `zero.h2h` reads from a config's missing key.
   Only flags given at a start change them, as for any setting. So no existing run changes on resume, and the farm's
   runs, whose play settings follow their trainer's config each gen, do not either; workers keep 'mover' when a seat
   names no view (`games.nn_seat` adds the keys only when they differ), as before.
@@ -11348,7 +11348,7 @@ general line (its ENGINE.md 292), reports its games/h against its 'mover' predec
 ### 90.4 Tests and checks
 
 `tests/test_root_view.py::test_hidden_information_games_default_to_root_view_for_new_runs_only`: the core's toys keep
-'mover'; a declared game's new run gets root view (and `{'preset': ...}` settings too); flags and a preset win key by
-key; a recorded config keeps its values, one lacking the keys resolves to 'mover' / 0, flags given at a restart still
-change them; the start's note and fork_run's. The runs' behaviour is section 16's (unchanged code); the gates of MTG
+'mover'; a declared game's new run gets root view; flags and a preset win key by
+key; any run config keeps its values, one lacking the keys (or `{'preset': ...}`) resolves to 'mover' / 0, flags given
+at a restart still change them; the start's note and fork_run's. The runs' behaviour is section 16's (unchanged code); the gates of MTG
 Zero's ENGINE.md 292 (optin-core, repin, farm release) ran on it.

@@ -113,7 +113,8 @@ def test_hidden_information_games_default_to_root_view_for_new_runs_only(monkeyp
     monkeypatch.setattr(pkg, 'hidden_info', frozenset({'toy'}))
     # a new run: the hidden-information defaults
     assert view(resolve()) == ROOT
-    assert view(resolve(saved={'preset': ''})) == ROOT     # (farm_h2h's --preset settings: not a recorded config)
+    # any run config is not a new run (farm_h2h's {'preset': ...} too: zero.h2h without a run config plays 'mover')
+    assert view(resolve(saved={'preset': ''})) == MOVER
     # flags given now win, key by key
     assert view(resolve(['--selfplay-leaf-value-view', 'mover'])) == ('mover', 'root', 0.5)
     assert view(resolve(['--selfplay-view-samples', '0'])) == ('root', 'root', 0.0)
@@ -123,7 +124,7 @@ def test_hidden_information_games_default_to_root_view_for_new_runs_only(monkeyp
     # a recorded run config: what it recorded ...
     rec = resolve(['--selfplay-leaf-value-view', 'mover', '--eval-leaf-value-view', 'mover',
                    '--selfplay-view-samples', '0'])
-    assert R.RECORDED_KEY in rec and view(rec) == MOVER
+    assert view(rec) == MOVER
     assert view(resolve(saved=rec)) == MOVER
     assert view(resolve(saved=resolve())) == ROOT
     # ... and a key it lacks (recorded before the setting existed) is the value its run played with

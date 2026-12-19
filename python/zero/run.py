@@ -230,7 +230,7 @@ DEFAULTS = dict(
     # the value head learns the views root-view leaves ask it for; view_sample_target: their value
     # target's q, 'next_q' (that seat's next search's root value, z if none) | 'z'. 0 = off.
     # These are a perfect-information game's values; a NEW run of a game its package declares of hidden information
-    # (GamePackage.hidden_info) gets HIDDEN_INFO_DEFAULTS instead (below, docs/az.md 16.6)
+    # (GamePackage.hidden_info) gets HIDDEN_INFO_DEFAULTS instead (below, docs/az.md 90)
     selfplay_leaf_value_view='mover', eval_leaf_value_view='mover', selfplay_view_samples=0.0,
     view_sample_target='next_q',
     # information-set merging (docs/search.md 3.16, docs/az.md 30): 1 = the seat's trees merge their nodes by the
@@ -536,23 +536,21 @@ PRESETS = {
 # DEFAULTS` sees the package's view.
 _CORE_DEFAULTS = dict(DEFAULTS)
 
-# The search settings of a NEW run of a hidden-information game (GamePackage.hidden_info; docs/az.md 16.6, the setting
+# The search settings of a NEW run of a hidden-information game (GamePackage.hidden_info; docs/az.md 90, the setting
 # since 2026-12-19): root-view leaf values in self-play and in every evaluation, and value-only samples for half of the
 # recorded decisions (MTG Zero's Delver line's values since 2026-10-29), so the value head learns the views the
 # root-view leaves ask it for. 'mover' (DEFAULTS) stays a perfect-information game's setting - the cheaper equivalent
 # there - and what a run that recorded it (or recorded no such key: a run of before the setting) keeps.
 HIDDEN_INFO_DEFAULTS = dict(selfplay_leaf_value_view='root', eval_leaf_value_view='root', selfplay_view_samples=0.5)
-# (every config.json zero.run writes holds every setting, `iters` among them: a saved config without it is not a run's
-# recorded config - e.g. farm_h2h's {'preset': ...} or a new fork_run network's {'game': ...})
-RECORDED_KEY = 'iters'
 
 
 def hidden_info_defaults(cfg, saved, given, preset):
     """cfg (resolved, its game resolved) with HIDDEN_INFO_DEFAULTS filled in, in place, when its game is one of the
-    active package's hidden-information games (GamePackage.hidden_info) and `saved` is not a run's recorded config
-    (RECORDED_KEY): each key that neither the flags given now nor the preset set. A recorded config keeps every value
-    it recorded, and a key it lacks stays DEFAULTS' (the value its run played with). Returns the keys filled in."""
-    if RECORDED_KEY in saved or cfg.get('game') not in package.active().hidden_info:
+    active package's hidden-information games (GamePackage.hidden_info) and there is no run config (`saved` empty: a
+    new run's first start): each key that neither the flags given now nor the preset set. A run config - any, whatever
+    it holds - keeps every value it has, and a key it lacks stays DEFAULTS' (the value its run played with; also what
+    zero.h2h reads from a config's missing key). Returns the keys filled in."""
+    if saved or cfg.get('game') not in package.active().hidden_info:
         return []
     filled = [k for k in HIDDEN_INFO_DEFAULTS if k not in given and k not in saved and k not in PRESETS.get(preset, {})]
     for k in filled:
@@ -561,7 +559,7 @@ def hidden_info_defaults(cfg, saved, given, preset):
 
 
 def leaf_view_note(cfg, saved):
-    """The start's log line about the run's leaf values when its game is of hidden information (docs/az.md 16.6), or
+    """The start's log line about the run's leaf values when its game is of hidden information (docs/az.md 90), or
     None: a new run says it got the hidden-information defaults, a recorded run that keeps 'mover' says so (pinned by
     its config; how to adopt root view)."""
     if cfg.get('game') not in package.active().hidden_info:
@@ -569,13 +567,13 @@ def leaf_view_note(cfg, saved):
     sp, ev = cfg.get('selfplay_leaf_value_view', 'mover'), cfg.get('eval_leaf_value_view', 'mover')
     vs = cfg.get('selfplay_view_samples', 0.0)
     now = f'self-play {sp}, evaluation {ev}, value-only samples {vs}'
-    if RECORDED_KEY not in saved:
-        return f'LEAF VALUES ({cfg["game"]}, a hidden-information game; a new run): {now} (docs/az.md 16.6)'
+    if not saved:
+        return f'LEAF VALUES ({cfg["game"]}, a hidden-information game; a new run): {now} (docs/az.md 90)'
     if 'mover' in (sp, ev):
         return (f'LEAF VALUES ({cfg["game"]}, a hidden-information game): {now} - as this run recorded (a recorded run '
                 f'keeps its settings); new runs of the game default to root view + value-only samples 0.5: a fork '
                 f'adopts them with --set selfplay_leaf_value_view=root eval_leaf_value_view=root '
-                f'selfplay_view_samples=0.5 (docs/az.md 16.6)')
+                f'selfplay_view_samples=0.5 (docs/az.md 90)')
     return None
 _CORE_PRESETS = dict(PRESETS)
 

@@ -195,10 +195,10 @@ class GamePackage:
                     opponent different setups while the seats alternate. Rolling self-play on this machine only. Default
                     none: every game the phase's spec
     hidden_info     the package's games of hidden information (game names, the resolved ones: list every layout
-                    revision's name; docs/az.md 16.6): a NEW run of one of them - a run without a recorded config - searches
+                    revision's name; docs/az.md 90): a NEW run of one of them - a run without a config.json - searches
                     with root-view leaf values and records value-only samples by default (`zero.run.HIDDEN_INFO_DEFAULTS`:
                     selfplay_ / eval_leaf_value_view 'root', selfplay_view_samples 0.5) unless its preset or its flags set
-                    them; a run's recorded config keeps what it recorded (a key it lacks: 'mover' / 0, the value of before).
+                    them; a run config keeps what it has (a key it lacks: 'mover' / 0, the value of before).
                     Default none: every game a perfect-information game ('mover', the cheaper equivalent there)
     """
 

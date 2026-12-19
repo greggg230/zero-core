@@ -417,7 +417,7 @@ def continuation(source, dest, it=None, overrides=None, copy=False, net=None, al
 
 
 def leaf_view_note(cfg):
-    """A continuation keeps its source's settings (docs/az.md 16.6): the line saying so when its game is one of the
+    """A continuation keeps its source's settings (docs/az.md 90): the line saying so when its game is one of the
     package's hidden-information games and it keeps 'mover' leaf values (how to adopt root view), else None."""
     from .. import package
     sp, ev = cfg.get('selfplay_leaf_value_view', 'mover'), cfg.get('eval_leaf_value_view', 'mover')
@@ -426,7 +426,7 @@ def leaf_view_note(cfg):
     return (f"LEAF VALUES: the fork keeps the source's self-play {sp} / evaluation {ev} leaf values; a new run of "
             f"{cfg['game']} (a hidden-information game) searches with root view + value-only samples 0.5: --set "
             f"selfplay_leaf_value_view=root eval_leaf_value_view=root selfplay_view_samples=0.5 adopts them "
-            f"(docs/az.md 16.6)")
+            f"(docs/az.md 90)")
 
 
 def _late(name, it):
