@@ -11448,4 +11448,27 @@ settings, seat keys, fingerprints, the bindings' stats and flags, the summary). 
 
 ### 92.5 Measured
 
-PENDING_CALIBRATION
+MTG Zero's EoE line before eoe5's launch (2026-12-19; its ENGINE.md 292): eoe3-mull@753 with eoe5's settings (root
+view, view samples 0.5, sims 64 / fast 16 / p_full 0.25 / minor 4, temp_moves 60, no branches), 384-768 self-play
+games per setting on the desktop's GPU (the throughput +- ~15% between repeats: another worker shares the machine).
+
+| setting (delta, neglect, samples) | escalated / checked | extra full share | network rows a game | rows recorded a game | games/h (repeats) |
+|---|---|---|---|---|---|
+| off | - | - | 6,651-6,679 | 108 | 16.5k, 14.1k, 13.0k |
+| -0.05, 1, 4 | 1.2% | +0.9% | 7,274 | 111 | 10.5k (one run) |
+| -0.02, 1, 4 | 5.2% | +3.9% | 7,707 | 125 | 13.1k |
+| **0, 1, 4 (eoe5)** | **19.1%** | **+14.3%** | 8,932-8,970 | 170 | 10.0k, 10.9k, 9.7k |
+| 0, 0, 4 | 15.6% | +11.7% | 8,496-8,565 | 157 | 9.5k, 13.1k |
+| 0, 1, 1 | 19.7% | +14.8% | 8,619 | 172 | 10.1k |
+| +0.02, 1, 4 | 46.8% | +35.1% | 10,829 | 250 | 9.1k |
+
+At (0, 1, 4) by decision class (1 + MTG Zero's DecisionKind): Priority 20% of 67,916 checked, the keep / mulligan 41%
+of 625, declare attackers 14%, declare blockers 22%, targets 15%; 2.85 probe walks a check. About a third of the rows
+recorded come from escalated searches (the selection effect, 92.2). Paired mean games/h: -30% against the trigger off.
+
+The probe's fixed kept hands (MTG Zero's ENGINE.md 292; 24 searches each, the bindings' tree): the 0-land sevens are
+never checked (root view's fast search already visits the mulligan, 24-49% of the visits); at delta 0 the trigger
+fires on 3 of 4 one-land sevens (75-100% of their fast searches, one-step mulligan value +0.008..+0.013 over the keep)
+and 1 of 4 six/seven-land sevens (100%, +0.037); the other three of those value the mulligan 0.036-0.10 below the keep,
+so only delta 0.05-0.1 reaches them - at a cost far past +15% full searches (+35% already at delta 0.02). The trade-off
+taken for eoe5: delta 0 (the spec's: fire when the network's own value ties or beats its move).
