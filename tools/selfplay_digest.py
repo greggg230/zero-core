@@ -117,6 +117,9 @@ def main(argv=None):
     ap.add_argument('--targets', default='visits,cq')
     ap.add_argument('--match-games', type=int, default=16)
     ap.add_argument('--max-steps', type=int, default=5000)
+    ap.add_argument('--leaf-value-view', default='mover', choices=('mover', 'root'),
+                    help="the network seats' leaf values (docs/search.md 3.6): 'root' for a root-view-only game "
+                         "(SearchGame::ROOT_VIEW_ONLY, docs/az.md 93), whose 'mover' search is refused")
     a = ap.parse_args(argv)
     sys.path.insert(0, os.path.abspath(a.root))
     importlib.import_module(a.package)
@@ -163,8 +166,13 @@ def main(argv=None):
     # a game without them, or a checkout from before them: none, as before)
     aux = {'aux': True} if (G.info(game).get('aux_layout') or []) else {}
     out['aux'] = bool(aux)
+    # (root view only when asked: the seat dicts of before otherwise, key for key)
+    view = {'leaf_value_view': 'root'} if a.leaf_value_view == 'root' else {}
+    if view:
+        out['leaf_value_view'] = 'root'
     for target in [t for t in a.targets.split(',') if t]:
-        kw = dict(selfplay=True, temp_moves=a.temp_moves, sims_fast=a.sims_fast, p_full=a.p_full, chance_k=a.chance_k)
+        kw = dict(selfplay=True, temp_moves=a.temp_moves, sims_fast=a.sims_fast, p_full=a.p_full, chance_k=a.chance_k,
+                  **view)
         if target != 'visits':
             kw.update(policy_target=target, cq_c_visit=50.0, cq_c_scale=1.0)
         seat = G.nn_seat('m', a.sims, **kw)
@@ -180,7 +188,7 @@ def main(argv=None):
         out['targets'][target] = {'samples': n, 'records': d, 'results': results_digest(res), 'games': len(res),
                                   'arrays': sorted(seen)}
     if a.match_games:
-        nn = G.nn_seat('m', a.sims, chance_k=a.chance_k)
+        nn = G.nn_seat('m', a.sims, chance_k=a.chance_k, **view)
         bot = {'bot': 'random'}
         seats = [[nn, bot] if g % 2 == 0 else [bot, nn] for g in range(a.match_games)]
         drv = G.Driver(game, seats, spec=spec, concurrency=a.match_games, seed=a.seed + 1, threads=a.threads,
