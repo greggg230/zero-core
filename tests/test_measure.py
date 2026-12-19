@@ -337,8 +337,9 @@ def test_heldout_make_losses_and_guards(base_run, tmp_path):
     vce = -(z[:, :2] * np.log(np.maximum(O['v'][:, :2], 1e-12))).sum(1)
     assert dec['value_ce'] == pytest.approx(float(vce.mean()), abs=1e-5)
     # the same rows each time (a frozen set), another set for another seed
-    assert heldout.HeldOut([str(d / 'ho.npz')]).evaluate(m) == dict(r, seconds=heldout.HeldOut(
-        [str(d / 'ho.npz')]).evaluate(m)['seconds'])
+    # (every field but `seconds`, the call's own wall time: two calls under load round to different hundredths)
+    again = heldout.HeldOut([str(d / 'ho.npz')]).evaluate(m)
+    assert {k: v for k, v in again.items() if k != 'seconds'} == {k: v for k, v in r.items() if k != 'seconds'}
     with pytest.raises(ValueError):
         H.check(features=H.features + 1)
     with pytest.raises(ValueError):
