@@ -567,6 +567,26 @@ def hidden_info_defaults(cfg, saved, given, preset):
     return filled
 
 
+ROOT_VIEW_KEYS = ('selfplay_leaf_value_view', 'eval_leaf_value_view')
+
+
+def root_view_refusal(cfg):
+    """The refusal (a message) of a run whose game is root-view-only (`SearchGame::ROOT_VIEW_ONLY`, docs/az.md 93) and
+    whose resolved settings search with 'mover' - a recorded config (a missing key is 'mover', the value its run played
+    with) or a flag - else None. Never switched silently: tools/root_view_migrate.py moves a recorded run on purpose."""
+    from .mcts import root_view_only
+    game = cfg.get('game')
+    if not game or not root_view_only(game):
+        return None
+    bad = [f'{k} {cfg.get(k, "mover")!r}' for k in ROOT_VIEW_KEYS if cfg.get(k, 'mover') != 'root']
+    if not bad:
+        return None
+    return (f"leaf_value_view 'mover' refused: {game} searches only with root-view leaf values (SearchGame::"
+            f"ROOT_VIEW_ONLY, docs/az.md 93), and this run's settings have {', '.join(bad)}. A run config that recorded "
+            f"'mover' moves on purpose with: python tools/root_view_migrate.py <run> (root view + value-only samples "
+            f"0.5, logged in the run); a new run or a flag: --selfplay-leaf-value-view root --eval-leaf-value-view root")
+
+
 def leaf_view_note(cfg, saved):
     """The start's log line about the run's leaf values when its game is of hidden information (docs/az.md 90), or
     None: a new run says it got the hidden-information defaults, a recorded run that keeps 'mover' says so (pinned by
@@ -3356,6 +3376,13 @@ def main(argv=None):
         with open(cfg_path) as f:
             saved = json.load(f)
     cfg = resolve_config(args, saved)
+    refusal = root_view_refusal(cfg)
+    if refusal:
+        # (docs/az.md 93: before the config is written - a refused start leaves the run as it was)
+        log(run, f'run REFUSED (exit status {EXIT_REFUSED}: the supervisor does not restart it): {refusal}')
+        runctl.write_state(run, 'run', state='refused', error=refusal[:1000])
+        print(refusal, file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_REFUSED)
     # (atomically: a kill mid-write would leave a truncated config.json every restart dies on)
     _write_json(cfg_path, cfg, strict=True, indent=1)
     note = leaf_view_note(cfg, saved)

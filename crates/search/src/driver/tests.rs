@@ -4953,6 +4953,7 @@ mod neartie;
 mod kind;
 // full searches at chosen classes and the escalation trigger (docs/search.md 3.24, 3.25)
 mod escalate;
+mod root_view_only;
 
 // ---------------------------------------------------------------- reuse by the observation (docs/search.md 3.18)
 

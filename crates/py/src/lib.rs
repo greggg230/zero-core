@@ -267,6 +267,7 @@ fn info_dict<'py>(py: Python<'py>, i: &GameInfo) -> PyResult<Bound<'py, PyDict>>
     d.set_item("max_row_tokens", i.max_row_tokens)?;
     d.set_item("head_tokens", i.head_tokens)?;
     d.set_item("prefix_segs", i.prefix_segs.clone())?;
+    d.set_item("root_view_only", i.root_view_only)?;
     Ok(d)
 }
 

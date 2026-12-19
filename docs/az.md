@@ -11472,3 +11472,56 @@ fires on 3 of 4 one-land sevens (75-100% of their fast searches, one-step mullig
 and 1 of 4 six/seven-land sevens (100%, +0.037); the other three of those value the mulligan 0.036-0.10 below the keep,
 so only delta 0.05-0.1 reaches them - at a cost far past +15% full searches (+35% already at delta 0.02). The trade-off
 taken for eoe5: delta 0 (the spec's: fire when the network's own value ties or beats its move).
+
+## 93. Root-view-only games: a 'mover' search is refused (`SearchGame::ROOT_VIEW_ONLY`; MTG Zero, 2026-12-19)
+
+### 93.1 Why
+
+Section 90 made root view the default of a NEW run of a hidden-information game, but left every other way to a 'mover'
+search open: a recorded run resumed, a fork of one, an evaluation, a head-to-head or analysis tool that builds its own
+seats, a play server, a farm job. The user decided (2026-12-19, after MTG Zero's EoE mulligan measurement, its
+ENGINE.md 292): for MTG "mover will always be wrong" - it must be impossible, not a default one can forget. So a game
+can declare that every search of it values other seats' leaves on the root decider's view, and the core refuses
+anything else loudly, naming the setting. No silent switch: a run that recorded 'mover' stops at its start until
+someone migrates it on purpose.
+
+### 93.2 What it does
+
+* **The declaration**: `const ROOT_VIEW_ONLY: bool = true` in the game's `SearchGame` impl (default false: either view,
+  as before; the core's toys keep false). `GameInfo::root_view_only` / the bindings' `info()['root_view_only']` carry
+  it; `zero.mcts.root_view_only(game)` reads it.
+* **The search refuses** (the lowest layers, which every entry point goes through):
+  * `Driver::new` refuses a network seat with `leaf_value_view` 'mover' of such a game - self-play and evaluation seats
+    alike, any seat of a match (so Elo evaluations, head-to-heads, the publishers' recorders and play servers built on the
+    driver, the native farm worker's jobs and the Python remote workers all stop there);
+  * the bindings' tree (`SearchTree.simulate`, `dynapi`) refuses `root_view=False` (the analysis tools' and
+    `zero.targets`' own searches);
+  * the Python driver (`zero.play.Slot`) refuses a 'mover' seat, and `zero.parity.search_py` a 'mover' reference search.
+* **Earlier, clearer refusals** where a setting has a name: a run's start (`zero.run.root_view_refusal`) refuses
+  resolved settings with `selfplay_leaf_value_view` / `eval_leaf_value_view` 'mover' - a recorded config's value, a
+  missing key ('mover', the value its run played with), or a flag - with exit status 78 (`EXIT_REFUSED`: the
+  supervisor does not restart it), before the config is written, state 'refused', the reason in log.txt; the native
+  worker refuses a self-play or evaluation job whose settings give 'mover' (`settings::root_view_check`, naming the run
+  setting and seat) before it plays; `tools/fork_run.py --source` refuses a fork that would keep 'mover' before
+  anything is copied.
+* **The migration, on purpose and logged**: `python tools/root_view_migrate.py <run>` (zero.tools.root_view_migrate; each
+  game repo has the same script) sets `selfplay_leaf_value_view` and `eval_leaf_value_view` to 'root' and
+  `selfplay_view_samples` to 0.5 (section 90's values; `--view-samples` another share), keeps the old config as
+  `config.pre-root-view-<time>.json`, appends a line to the run's `root_view_migrations.jsonl` (not a config key: a
+  worker refuses settings it does not know) and one to its log.txt; a running run is refused (pause it first). A fork
+  takes the same change with `fork_run.py ... --root-view` (recorded in its fork.json, printed). The run's evaluations
+  move to the root-view Elo pool (`-rv`, 16.2).
+
+### 93.3 Costs
+
+None at run time (a constant tested once per driver / walk). A run that recorded 'mover' costs a deliberate migration.
+
+### 93.4 Tests and checks
+
+`crates/search/src/driver/tests/root_view_only.rs` (a root-view-only stand-in of `HiddenMull`: `Driver::new` refuses a
+'mover' seat, self-play and evaluation, also one 'mover' seat beside a root one; root seats play every game; the tree
+refuses `simulate(root_view=false)`; the same game without the declaration keeps either view);
+`crates/worker/src/settings.rs::a_root_view_only_games_jobs_refuse_mover` (self-play and evaluation jobs, a seat's own
+set back to 'mover'); `tests/test_root_view_only.py` (the toys are not declared; a run's start refused with exit 78
+and its config untouched; fork_run's refusal and `--root-view`; the Python driver and the parity reference refuse; the
+migration tool). The game's own tests prove each of its entry points (MTG Zero's ENGINE.md 293).

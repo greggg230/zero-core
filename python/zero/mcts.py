@@ -447,6 +447,31 @@ def check_leaf_view(view='mover', share=0.0, target='next_q', what='leaf_value_v
         raise ValueError(f'view_sample_target {target!r}: one of {VIEW_TARGETS}')
 
 
+def root_view_refusal(game, what):
+    """The refusal of a 'mover' leaf view in a search of a root-view-only game (docs/az.md 93; the Rust
+    `dynapi::root_view_refusal`'s words)."""
+    return (f"leaf_value_view 'mover' refused: {game} searches only with root-view leaf values (leaf_value_view 'root'; "
+            f"SearchGame::ROOT_VIEW_ONLY, docs/az.md 93) - {what} is a 'mover' search. A run config that recorded "
+            f"'mover' moves with tools/root_view_migrate.py <run>")
+
+
+def root_view_only(game):
+    """Whether every search of `game` (a game name or an engine `Game`) must use root-view leaf values
+    (`SearchGame::ROOT_VIEW_ONLY`, the engine's `info()['root_view_only']`; docs/az.md 93)."""
+    if isinstance(game, str):
+        from .games import engine
+        return bool(engine().game_info_of(game).get('root_view_only', False))
+    return bool(game.info().get('root_view_only', False))
+
+
+def check_root_view_only(game, view, what='leaf_value_view'):
+    """ValueError when `game` is root-view-only (docs/az.md 93) and `view` is not 'root' (`what`: the setting or
+    the search that has it, in the message)."""
+    if view != 'root' and root_view_only(game):
+        name = game if isinstance(game, str) else game.name
+        raise ValueError(root_view_refusal(name, f"{what} {view!r}"))
+
+
 def check_merge(on=False, view='mover', selfplay=False, what='infoset_merge'):
     """Information-set merging (docs/search.md 3.16): 0 / 1 (False / True); on needs root-view leaf values (an
     other seat's merged node is valued from the root decider's view, the same in every world of its observation)

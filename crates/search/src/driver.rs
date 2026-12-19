@@ -2876,6 +2876,11 @@ impl<G: SearchGame> Driver<G> {
                         return Err("belief_tilts: not built for a lookahead seat (its belief is belief_tilt's)".into());
                     }
                     n.root_search.check()?;
+                    if G::ROOT_VIEW_ONLY && n.leaf_value_view != LeafView::Root {
+                        // (docs/az.md 93: a hidden-information game whose searches must value other seats' leaves on
+                        // the root decider's view; every seat, self-play and evaluation, lookahead included)
+                        return Err(crate::dynapi::root_view_refusal(G::NAME, "a network seat with leaf_value_view 'mover'"));
+                    }
                     if n.infoset_merge {
                         // (docs/search.md 3.16: an other seat's merged node is valued from the root decider's view,
                         // the same in every world of its observation - the mover's view would be one world's)

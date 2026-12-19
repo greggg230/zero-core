@@ -29,6 +29,15 @@ pub struct GameInfo {
     pub head_tokens: usize,
     /// The prefix segments (`PREFIX_SEGS`, docs/az.md 88; empty: none).
     pub prefix_segs: Vec<u16>,
+    /// Every search of the game uses root-view leaf values (`SearchGame::ROOT_VIEW_ONLY`, docs/az.md 93).
+    pub root_view_only: bool,
+}
+
+/// The refusal of a 'mover' leaf view in a search of a game with `SearchGame::ROOT_VIEW_ONLY` (docs/az.md 93).
+pub fn root_view_refusal(game: &str, what: &str) -> String {
+    format!("leaf_value_view 'mover' refused: {game} searches only with root-view leaf values (leaf_value_view 'root'; \
+             SearchGame::ROOT_VIEW_ONLY, docs/az.md 93) - {what} is a 'mover' search. A run config that recorded 'mover' \
+             moves with tools/root_view_migrate.py <run>")
 }
 
 pub fn game_info<G: SearchGame>() -> GameInfo {
@@ -45,6 +54,7 @@ pub fn game_info<G: SearchGame>() -> GameInfo {
         max_row_tokens: (G::MAX_ROW_TOKENS != usize::MAX).then_some(G::MAX_ROW_TOKENS),
         head_tokens: G::HEAD_TOKENS,
         prefix_segs: G::PREFIX_SEGS.to_vec(),
+        root_view_only: G::ROOT_VIEW_ONLY,
     }
 }
 
@@ -429,6 +439,9 @@ impl<G: SearchGame> DynTree for TreeBox<G> {
     fn simulate(&mut self, live: &dyn DynGame, c_puct: f64, chance_k: u32, margin_w: f64, root_view: bool, rows: bool) -> Result<Option<Leaf>, String> {
         if self.leaf.is_some() {
             return Err("expand the previous leaf first".into());
+        }
+        if G::ROOT_VIEW_ONLY && !root_view {
+            return Err(root_view_refusal(G::NAME, "simulate(root_view=False)"));
         }
         let tails = !G::TAILS.is_empty() || G::OPTION_POINTERS;
         if tails && !rows {

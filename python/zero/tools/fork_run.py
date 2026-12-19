@@ -338,7 +338,8 @@ def _portable(p):
     return portable_path(os.path.abspath(p).replace('\\', '/'))
 
 
-def continuation(source, dest, it=None, overrides=None, copy=False, net=None, allow_draft=False, farm=FARM_OWN, data=True):
+def continuation(source, dest, it=None, overrides=None, copy=False, net=None, allow_draft=False, farm=FARM_OWN, data=True,
+                 root_view=False):
     from .. import package
     from ..run import DEFAULTS, latest_iter, model_path
     if os.path.exists(os.path.join(dest, 'config.json')):
@@ -372,6 +373,7 @@ def continuation(source, dest, it=None, overrides=None, copy=False, net=None, al
             it = min(it, r) if r is not None else None
     if it is None or not os.path.exists(model_path(source, it)):
         raise SystemExit(f'{source}: no checkpoint {it}')
+    overrides, root_view_change = fork_root_view(cfg, overrides, root_view)
     settings = dict(cfg, **(overrides or {}))
     # the fork's farm runs (docs/az.md 70): decided - or refused - before anything is copied
     farm_changes, farm_notes = fork_farm(cfg, overrides, dest, farm, source)
@@ -402,7 +404,8 @@ def continuation(source, dest, it=None, overrides=None, copy=False, net=None, al
     with open(os.path.join(dest, 'config.json'), 'w') as f:
         json.dump(cfg, f, indent=1)
     write_fork(dest, {'kind': 'continuation', 'source': _portable(source), 'iter': it, 'net': _portable(net) if net else None,
-                      'farm': {'mode': farm or FARM_OWN, 'changes': farm_changes}, 'started': None})
+                      'farm': {'mode': farm or FARM_OWN, 'changes': farm_changes}, 'started': None,
+                      **({'root_view_migration': root_view_change} if root_view_change else {})})
     print(f'{source} @ iter {it} -> {dest}: {len(need)} checkpoints, {len(dirs)} data iterations, {len(rows)} metrics rows'
           + (' (and its resolver network)' if co else '') + ('' if data else ' (--no-data: no window shards)'))
     if size:
@@ -410,10 +413,41 @@ def continuation(source, dest, it=None, overrides=None, copy=False, net=None, al
               f'its Elo results dropped')
     for ln in farm_notes:
         print(ln, flush=True)
+    if root_view_change:
+        print(f"ROOT VIEW MIGRATION (--root-view, docs/az.md 93): {root_view_change['old']} -> {root_view_change['new']} "
+              f"(recorded in the fork's fork.json)", flush=True)
     note = leaf_view_note(cfg)
     if note:
         print(note, flush=True)
     print(f'next: python tools/supervise.py {dest}   (resumes after iteration {it})')
+
+
+ROOT_VIEW_SETTINGS = {'selfplay_leaf_value_view': 'root', 'eval_leaf_value_view': 'root', 'selfplay_view_samples': 0.5}
+
+
+def fork_root_view(cfg, overrides, root_view=False):
+    """A fork of a root-view-only game (`SearchGame::ROOT_VIEW_ONLY`, docs/az.md 93) searches with root view: its
+    source's config (with the --set overrides) giving 'mover' is refused before anything is copied, unless `root_view`
+    (--root-view: the migration of tools/root_view_migrate.py - root view, value-only samples 0.5 - as overrides).
+    -> (the overrides, the change {'old', 'new'} or None)."""
+    from ..mcts import root_view_only
+    over = dict(overrides or {})
+    if root_view:
+        settings = dict(cfg, **over)
+        old = {'selfplay_leaf_value_view': settings.get('selfplay_leaf_value_view', 'mover'),
+               'eval_leaf_value_view': settings.get('eval_leaf_value_view', 'mover'),
+               'selfplay_view_samples': settings.get('selfplay_view_samples', 0.0)}
+        over.update(ROOT_VIEW_SETTINGS)
+        return over, ({'old': old, 'new': dict(ROOT_VIEW_SETTINGS)} if old != ROOT_VIEW_SETTINGS else None)
+    settings = dict(cfg, **over)
+    game = settings.get('game', 'toy')
+    bad = [f'{k} {settings.get(k, "mover")!r}' for k in ('selfplay_leaf_value_view', 'eval_leaf_value_view')
+           if settings.get(k, 'mover') != 'root']
+    if bad and root_view_only(game):
+        raise SystemExit(f"leaf_value_view 'mover' refused: {game} searches only with root-view leaf values "
+                         f"(SearchGame::ROOT_VIEW_ONLY, docs/az.md 93), and the fork would have {', '.join(bad)}: add "
+                         f"--root-view (root view + value-only samples 0.5, recorded in its fork.json) or --set the views")
+    return over, None
 
 
 def leaf_view_note(cfg):
@@ -565,6 +599,9 @@ def main(argv=None):
                     "its own self-play (a best-response fork, docs/az.md 14.7)")
     ap.add_argument('--net', default=None, help="another network as the fork's checkpoint K (module docstring)")
     ap.add_argument('--allow-draft', action='store_true', help="continue a run of the game's draft token layout (R16)")
+    ap.add_argument('--root-view', action='store_true',
+                    help="root-view leaf values + value-only samples 0.5 (docs/az.md 93: a root-view-only game's fork "
+                         "of a run that recorded 'mover' is refused without it)")
     ap.add_argument('--farm', default=FARM_OWN, metavar='own|none|NAME',
                     help="the fork's farm runs (docs/az.md 70): 'own' (default: named after --dest), 'none' (this "
                          "machine only) or a farm run name - never the source's")
@@ -573,7 +610,8 @@ def main(argv=None):
     for kv in a.set:
         k, _, v = kv.partition('=')
         over[k.strip().replace('-', '_')] = parse_value(v)
-    continuation(a.source, a.dest, a.iter, over, a.copy, a.net, a.allow_draft, a.farm, data=not a.no_data)
+    continuation(a.source, a.dest, a.iter, over, a.copy, a.net, a.allow_draft, a.farm, data=not a.no_data,
+                 root_view=a.root_view)
     return 0
 
 

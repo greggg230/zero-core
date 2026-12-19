@@ -181,6 +181,12 @@ pub trait SearchGame: Clone + Send + Sync + 'static {
     fn value_only_decision(&self) -> bool {
         false
     }
+    /// Every search of this game values a leaf of another seat than the root's decider on the root decider's own view
+    /// (`leaf_value_view` 'root', docs/az.md 93; docs/search.md 3.6): a hidden-information game whose other seats' rows
+    /// cannot see the root decider's hidden cards. Then a network seat with `leaf_value_view` 'mover' is refused by
+    /// `Driver::new`, and `simulate(root_view=false)` by the dynamic tree (`dynapi`), each naming the setting - loudly,
+    /// never switched silently. Default false (either view).
+    const ROOT_VIEW_ONLY: bool = false;
     /// The game is over (`to_move()` None) but its result comes from outside: episodes of
     /// another game decide it (docs/search.md 1.1). Until `resolve`, the search treats this
     /// terminal as a leaf the network evaluates and the driver parks the game; nothing calls

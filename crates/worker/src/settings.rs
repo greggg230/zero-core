@@ -872,6 +872,16 @@ pub fn eval_spec_of(c: &Settings) -> Result<String, String> {
     }
 }
 
+/// A root-view-only game's (`GameInfo::root_view_only`, docs/az.md 93) network seat must search with leaf_value_view
+/// 'root': a job whose settings give 'mover' (`setting`: the run setting it came from) is refused before it plays.
+fn root_view_check(info: &GameInfo, seat: &Value, setting: &str) -> Result<(), String> {
+    let view = seat.get("leaf_value_view").and_then(|v| v.as_str()).unwrap_or("mover");
+    if info.root_view_only && view != "root" {
+        return Err(zero_search::dynapi::root_view_refusal(info.name, &format!("the job's {setting} {view:?}")));
+    }
+    Ok(())
+}
+
 /// The driver Python's `Run.play_match` builds for an evaluation of `games` games between `seats` (game g:
 /// `seats` for even g, reversed for odd g; a network seat is `Run.nn_seat(key, c['eval_sims'])` with key 'm'
 /// in `seats[0]` and 'o' in `seats[1]` - a seat with a set the same of the settings with its set over them (docs/az.md
@@ -904,6 +914,9 @@ pub fn eval_driver_cfg(c: &Settings, info: &GameInfo, seats: &[EvalSeat], games:
                 serde_json::json!({"bot": b})
             }
         });
+        if s.net().is_some() {
+            root_view_check(info, dicts.last().unwrap(), &format!("seat {k}: eval_leaf_value_view"))?;
+        }
     }
     let table: Vec<Vec<Value>> = (0..games).map(|g| if g % 2 == 0 { vec![dicts[0].clone(), dicts[1].clone()] } else { vec![dicts[1].clone(), dicts[0].clone()] }).collect();
     let conc = conc.unwrap_or(usize_of(c, "conc")?).min(games.max(1) as usize);
@@ -1062,6 +1075,7 @@ pub fn selfplay_driver_cfg(c: &Settings, info: &GameInfo, seed: u64, net: u32) -
         return Err("selfplay_archive: archive starts are set up in Python (zero/forks.py): unsupported by the native worker".into());
     }
     let seat = selfplay_seat(c, "m")?;
+    root_view_check(info, &seat, "selfplay_leaf_value_view")?;
     let PyJson::List(players) = c.req("players")? else {
         return Err("players: a list of player counts".into());
     };
@@ -1099,7 +1113,7 @@ mod tests {
     use super::*;
 
     fn info() -> GameInfo {
-        GameInfo { name: "t", num_actions: 4, num_features: 3, min_players: 2, max_players: 2, bots: vec![], aux: vec![("belief", 4), ("deck", 4)], tails: vec![], option_pointers: false, max_row_tokens: None, head_tokens: 0, prefix_segs: vec![] }
+        GameInfo { name: "t", num_actions: 4, num_features: 3, min_players: 2, max_players: 2, bots: vec![], aux: vec![("belief", 4), ("deck", 4)], tails: vec![], option_pointers: false, max_row_tokens: None, head_tokens: 0, prefix_segs: vec![], root_view_only: false }
     }
 
     fn base() -> Settings {
@@ -1325,6 +1339,32 @@ mod tests {
         let bad = [EvalSeat::parse(&serde_json::json!({"net": 1, "set": {"eval_infoset_merge": 1, "eval_leaf_value_view": "mover"}})).unwrap(), EvalSeat::Net(1)];
         let e = eval_driver_cfg(&c, &info(), &bad, 4, 0, true, None, None, None).unwrap_err();
         assert!(e.contains("seat 0") && e.contains("infoset_merge"), "{e}");
+    }
+
+    #[test]
+    fn a_root_view_only_games_jobs_refuse_mover() {
+        // (docs/az.md 93) a self-play or evaluation job of a root-view-only game whose settings give 'mover' (or no
+        // key: the value a run of before played with) is refused before it plays, naming the setting
+        let ro = GameInfo { root_view_only: true, ..info() };
+        let c = base();
+        let e = selfplay_driver_cfg(&c, &ro, 3, 1).unwrap_err();
+        assert!(e.contains("leaf_value_view 'mover' refused") && e.contains("selfplay_leaf_value_view"), "{e}");
+        assert!(selfplay_driver_cfg(&c, &info(), 3, 1).is_ok(), "a game without the declaration: either view");
+        let mut r = base();
+        r.set("selfplay_leaf_value_view", PyJson::Str("root".into()));
+        assert!(selfplay_driver_cfg(&r, &ro, 3, 1).is_ok());
+        let mut c = base();
+        c.set("eval_sims", PyJson::Int(16));
+        c.set("game", PyJson::Str("t".into()));
+        c.set("eval_spec", PyJson::Str("{}".into()));
+        let e = eval_driver_cfg(&c, &ro, &[EvalSeat::Net(1), EvalSeat::Net(2)], 4, 0, true, None, None, None).unwrap_err();
+        assert!(e.contains("leaf_value_view 'mover' refused") && e.contains("seat 0: eval_leaf_value_view"), "{e}");
+        c.set("eval_leaf_value_view", PyJson::Str("root".into()));
+        assert!(eval_driver_cfg(&c, &ro, &[EvalSeat::Net(1), EvalSeat::Net(2)], 4, 0, true, None, None, None).is_ok());
+        // a seat's own set back to 'mover': refused, naming the seat
+        let bad = [EvalSeat::Net(1), EvalSeat::parse(&serde_json::json!({"net": 2, "set": {"eval_leaf_value_view": "mover"}})).unwrap()];
+        let e = eval_driver_cfg(&c, &ro, &bad, 4, 0, true, None, None, None).unwrap_err();
+        assert!(e.contains("seat 1: eval_leaf_value_view"), "{e}");
     }
 
     #[test]

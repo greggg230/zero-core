@@ -146,6 +146,7 @@ def search_py(g, ev, sims, seed, c_puct=1.0, chance_k=0, redet=True, cq=None, tr
     a list that gets each leaf's world's auxiliary targets for the viewer (`Game.aux_target`) when the
     leaf is in the root's round; `gumbel` = (m, noise, c_visit, c_scale): a Gumbel root search (docs/search.md
     3.7; the schedule of `sims` simulations, as the driver's: a fresh root's walks are its first sims - 1)."""
+    mcts.check_root_view_only(g, 'root' if root_view else 'mover', 'search_py: root_view=False, leaf_value_view')
     rng = random.Random(seed)
     t = mcts.Tree(g, redet, rng)
     t.set_root_min(root_min)

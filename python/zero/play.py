@@ -374,6 +374,10 @@ class Slot:
         self.np_rng = np.random.default_rng(rng.randrange(1 << 30))
         self.search_rng = random.Random(rng.randrange(1 << 30))
         self.game = engine().Game(game, spec, len(seats), rng.getrandbits(63))
+        for i, s in enumerate(seats):
+            # (a root-view-only game, docs/az.md 93: no seat searches with 'mover' - the Rust driver's refusal)
+            if not isinstance(s, str):
+                mcts.check_root_view_only(self.game, s.leaf_value_view, f'seat {i}: leaf_value_view')
         self.n = len(seats)
         self.seats = seats
         self.bots = {i: make_bot(game, s, random.Random(rng.randrange(1 << 30)))
