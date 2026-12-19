@@ -130,6 +130,42 @@ struct Tally {
     cap_f_e6: u64,
     cap_changed: u64,
     cap_targets: u64,
+    cap_forced: u64,
+    /// The escalation trigger (docs/search.md 3.25; `DriverStats::esc_checked` ...): per decision class (tag, checked,
+    /// escalated).
+    esc_checked: u64,
+    esc_triggered: u64,
+    esc_walks: u64,
+    esc_dropped_sims: u64,
+    esc_tags: Vec<(u16, u64, u64)>,
+}
+
+impl Tally {
+    fn esc_tag(&mut self, tag: u16, triggered: bool) {
+        let i = match self.esc_tags.iter().position(|t| t.0 == tag) {
+            Some(i) => i,
+            None => {
+                self.esc_tags.push((tag, 0, 0));
+                self.esc_tags.len() - 1
+            }
+        };
+        if triggered {
+            self.esc_tags[i].2 += 1;
+        } else {
+            self.esc_tags[i].1 += 1;
+        }
+    }
+}
+
+/// The escalation trigger's check of the current decision (`NnSeat::escalate`, docs/search.md 3.25): not begun (`Off`),
+/// probing its neglected root options (`Probe`: the fast search's move, the options to value, the probe walks left), or
+/// over for this decision (`Done`).
+#[derive(Debug, Default)]
+pub(super) enum Esc {
+    #[default]
+    Off,
+    Probe { best: usize, cands: Vec<usize>, left: u32 },
+    Done,
 }
 
 fn run_chunk<G: SearchGame>(sh: &Shared<G>, g: usize, c: usize, scratch: &mut WScratch<G>) -> Result<(), String> {
@@ -315,6 +351,19 @@ fn run_chunk<G: SearchGame>(sh: &Shared<G>, g: usize, c: usize, scratch: &mut WS
         k.cap_f_e6.fetch_add(n.cap_f_e6, Ordering::Relaxed);
         k.cap_changed.fetch_add(n.cap_changed, Ordering::Relaxed);
         k.cap_targets.fetch_add(n.cap_targets, Ordering::Relaxed);
+        k.cap_forced.fetch_add(n.cap_forced, Ordering::Relaxed);
+    }
+    if n.esc_checked > 0 || n.esc_walks > 0 || n.esc_triggered > 0 || !n.esc_tags.is_empty() {
+        k.esc_checked.fetch_add(n.esc_checked, Ordering::Relaxed);
+        k.esc_triggered.fetch_add(n.esc_triggered, Ordering::Relaxed);
+        k.esc_walks.fetch_add(n.esc_walks, Ordering::Relaxed);
+        k.esc_dropped_sims.fetch_add(n.esc_dropped_sims, Ordering::Relaxed);
+        let mut t = lock(&k.esc_tags);
+        for &(tag, a, b) in &n.esc_tags {
+            let e = t.entry(tag).or_default();
+            e.0 += a;
+            e.1 += b;
+        }
     }
     if n.value_only > 0 {
         k.value_only_decisions.fetch_add(n.value_only, Ordering::Relaxed);
@@ -556,6 +605,7 @@ fn init_slot<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, n_: &m
     slot.pdedup.reset();
     slot.rq.clear();
     slot.rv.clear();
+    slot.esc_rows.clear();
     slot.view_wait.clear();
     slot.pending = None;
     slot.ext_payload = None;
@@ -623,6 +673,7 @@ fn drop_game<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, msg: S
         branch: slot.branch.take(),
         start: slot.start_ix.take(),
         neartie: None,
+        escalated: Vec::new(),
         branched: false,
         resign: None,
         abort_reason: Some("panic"),
@@ -645,6 +696,7 @@ fn drop_game<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, msg: S
     slot.pdedup.reset();
     slot.rq.clear();
     slot.rv.clear();
+    slot.esc_rows.clear();
     slot.view_wait.clear();
     slot.drop_trees();
     slot.look = None;
@@ -785,6 +837,10 @@ fn advance_slot<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, bufs: &mut [L
         if slot.budget_pending && slot.sims >= slot.target.unwrap() {
             // (docs/search.md 3.21: the fresh root is evaluated; its priors choose the budget)
             choose_budget(slot, seat, p);
+        }
+        if slot.sims >= slot.target.unwrap() && seat.escalate.is_some() && escalate(slot, seat, p, n) {
+            // (the escalation trigger, docs/search.md 3.25: a probe walk to make, or the decision searched again as full)
+            continue;
         }
         if slot.sims >= slot.target.unwrap() {
             n.minor += slot.minor as u64;
@@ -1321,6 +1377,15 @@ fn start<G: SearchGame>(slot: &mut Slot<G>, seat: &NnSeat, p: usize) {
         slot.cap_f = seat.p_full;
     }
     let game = slot.game.as_ref().unwrap();
+    // full searches at chosen decision classes (docs/search.md 3.24): the coin above was drawn all the same (the
+    // streams do not move); a decision of a listed class takes the full budget whatever it said
+    slot.forced = false;
+    if seat.selfplay && seat.sims_fast.is_some() && seat.full_forced(game.decision_tag()) {
+        slot.forced = adaptive || !slot.full;
+        slot.full = true;
+        slot.target = Some(seat.sims);
+        slot.cap_f = 1.0;
+    }
     // a minor decision (self-play seats with sims_minor): its own budget, never recorded (the
     // playout-cap draw above is made all the same, so the streams do not depend on it)
     slot.minor = seat.selfplay && seat.sims_minor.is_some() && game.minor_decision();
@@ -1328,7 +1393,11 @@ fn start<G: SearchGame>(slot: &mut Slot<G>, seat: &NnSeat, p: usize) {
         slot.full = false;
         slot.target = seat.sims_minor;
     }
-    slot.budget_pending = adaptive && !slot.minor;
+    slot.budget_pending = adaptive && !slot.minor && !slot.full;
+    // (the escalation trigger checks the decision once its search is done, docs/search.md 3.25)
+    slot.esc = Esc::Off;
+    slot.escalated = false;
+    slot.esc_extra = 0;
     // a lighter decision class (`SearchGame::sims_divisor`): the drawn budget divided
     let div = game.sims_divisor();
     if div > 1 {
@@ -1387,6 +1456,91 @@ fn start<G: SearchGame>(slot: &mut Slot<G>, seat: &NnSeat, p: usize) {
     }
 }
 
+/// The escalation trigger (`NnSeat::escalate`, docs/search.md 3.25), seat `p`'s search done: true when the search goes
+/// on - a probe walk set up, or the decision escalated to a full search from a fresh root - false when the decision is
+/// to be decided now. A playout-cap self-play seat's fast search (not minor, not a branch's deviation) is checked once:
+/// its move (argmax of the visits without forced walks, then P0) and its neglected root options (visits <= neglect, or
+/// a share below `share`); each neglected option is valued one step from the root - Q from its visits when it has
+/// them, else one probe walk (`Tree::probe_root`: counted as forced, so the decision's visit-based outputs leave it
+/// out), `samples` walks when its move meets chance (an outcome key under it). The search escalates when a neglected
+/// option's value is at least the move's Q - delta.
+fn escalate<G: SearchGame>(slot: &mut Slot<G>, seat: &NnSeat, p: usize, n: &mut Tally) -> bool {
+    let e = seat.escalate.expect("internal: escalate without its settings");
+    if matches!(slot.esc, Esc::Done) {
+        return false;
+    }
+    let tree = slot.trees[p].as_mut().unwrap();
+    let root = tree.root;
+    if matches!(slot.esc, Esc::Off) {
+        if slot.full || slot.minor || slot.dev_now || !seat.selfplay || seat.sims_fast.is_none() || !tree.expanded(root) {
+            slot.esc = Esc::Done;
+            return false;
+        }
+        let n0 = tree.root_visits_pruned();
+        if n0.len() < 2 {
+            slot.esc = Esc::Done;
+            return false;
+        }
+        let tot: u64 = n0.iter().map(|&x| x as u64).sum();
+        let best = argmax_visits(&n0, &tree.priors0(root));
+        let cands: Vec<usize> = (0..n0.len()).filter(|&i| i != best && (n0[i] <= e.neglect || (n0[i] as f64) < e.share * tot as f64)).collect();
+        n.esc_checked += 1;
+        let left = cands.len() as u32 * e.samples;
+        slot.esc = Esc::Probe { best, cands, left };
+    }
+    let Esc::Probe { best, cands, left } = &mut slot.esc else { unreachable!() };
+    // the next probe walk: the first neglected option short of its walks (a bound on them all, `left`: a walk that is
+    // lost - a restart - is not waited for)
+    if *left > 0 {
+        for &i in cands.iter() {
+            let need = if tree.nouts(root, i) > 0 { e.samples } else { 1 };
+            if tree.n_of(root, i) < need {
+                *left -= 1;
+                tree.probe_root(i);
+                slot.target = Some(slot.target.unwrap() + 1);
+                slot.esc_extra += 1;
+                n.esc_walks += 1;
+                return true;
+            }
+        }
+    }
+    let q = |i: usize| {
+        let k = tree.n_of(root, i);
+        (k > 0).then(|| tree.w_of(root, i) / k as f64)
+    };
+    let Some(qb) = q(*best) else {
+        slot.esc = Esc::Done;
+        return false;
+    };
+    let fire = cands.iter().any(|&i| q(i).is_some_and(|x| x >= qb - e.delta));
+    let tag = slot.game.as_ref().unwrap().decision_tag();
+    n.esc_tag(tag, false);
+    slot.esc = Esc::Done;
+    if !fire {
+        return false;
+    }
+    // escalated: the fast search is dropped, the decision searched as a full one from a fresh root - the full budget
+    // (the game's divisor applied), the root noise at the root's evaluation (`apply_eval`), the full search's belief
+    // and root floor; recorded, its rows flagged
+    n.esc_triggered += 1;
+    n.esc_tag(tag, true);
+    n.esc_dropped_sims += slot.sims as u64;
+    let game = slot.game.as_ref().unwrap();
+    let t = slot.trees[p].as_mut().unwrap();
+    t.reset(game, p, &slot.legal, seat.redet, &mut slot.search_rng);
+    t.set_merge(seat.infoset_merge).expect("internal: set_merge right after reset");
+    slot.full = true;
+    slot.escalated = true;
+    slot.esc_extra = 0;
+    let div = game.sims_divisor();
+    let target = if div > 1 { (seat.sims / div).max(1) } else { seat.sims };
+    slot.target = Some(target);
+    slot.sims = 0;
+    slot.belief = seat.takes_belief(true);
+    t.set_root_min(root_floor(seat.root_min_visits, seat.root_min_visits_max_actions, true, slot.legal.len(), target));
+    true
+}
+
 /// The budget of a decision under `FullRule::PriorUncertainty` (docs/search.md 3.21), its root expanded: full when
 /// the coin drawn at `start` is below the chance `full_share` of the root's priors P0 (before any noise); then what
 /// `start` sets by the draw - the budget (the game's divisor applied), the belief, the root noise of a full search
@@ -1419,6 +1573,9 @@ fn start_dev<G: SearchGame>(slot: &mut Slot<G>, seat: &NnSeat, p: usize) {
     slot.minor = false;
     slot.belief = false;
     slot.dev_now = true;
+    slot.esc = Esc::Done;
+    slot.escalated = false;
+    slot.esc_extra = 0;
     let game = slot.game.as_ref().unwrap();
     match slot.trees[p].as_mut() {
         None => {
@@ -1548,7 +1705,7 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
     if !slot.view_wait.is_empty() && !slot.minor && slot.view_wait.iter().any(|w| w.1 as usize == p) {
         let w = if gumbel {
             tree.gumbel_q()
-        } else if tree.root_min() > 0 {
+        } else if tree.pruning() {
             tree.root_win_pruned()
         } else {
             tree.win(root)
@@ -1566,7 +1723,7 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
     // with the root minimum visits (docs/search.md 3.5) the visit-based outputs - temperature
     // sampling, the 'visits' rule, the 'visits' target, the root value q - leave the forced walks
     // out; the 'cq' rule and target read Q from every visit
-    let pruned = if tree.root_min() > 0 { Some(tree.root_visits_pruned()) } else { None };
+    let pruned = if tree.pruning() { Some(tree.root_visits_pruned()) } else { None };
     let nv: &[u32] = pruned.as_deref().unwrap_or(&nv_all);
     let p0 = tree.priors0(root);
     let acts = tree.acts(root);
@@ -1576,9 +1733,11 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
     if capped {
         n.cap_decisions += 1;
         n.cap_full += slot.full as u64;
-        n.cap_sims += slot.target.unwrap_or(0) as u64;
+        // (the search's budget: the escalation trigger's probe walks of a fast search are not, docs/search.md 3.25)
+        n.cap_sims += slot.target.unwrap_or(0).saturating_sub(slot.esc_extra) as u64;
         n.cap_g_e6 += (seat.p_full_rule.g_of(&p0) * 1e6).round() as u64;
         n.cap_f_e6 += (slot.cap_f.clamp(0.0, 1.0) * 1e6).round() as u64;
+        n.cap_forced += (slot.full && slot.forced) as u64;
     }
     let i = if nv.is_empty() {
         0
@@ -1695,6 +1854,10 @@ fn decide<G: SearchGame>(cfg: &DriverCfg, slot: &mut Slot<G>, seat: &NnSeat, p: 
         // (the records of this state - the decider's and its value-only rows - at a listed decision class: their value
         // target, docs/search.md 3.23)
         note_value_q(slot.game.as_ref().unwrap(), seat, r0..slot.records.len(), &mut slot.rv);
+        if slot.escalated {
+            // (the rows of an escalated search - the decider's and its value-only rows: GameResult::escalated)
+            slot.esc_rows.extend(r0 as u32..slot.records.len() as u32);
+        }
     }
     // branching (docs/search.md 2.11): the reservoir over the game's eligible decisions - a
     // recording self-play seat's search of a decision (>= 2 options) that is not minor - keeps a copy
@@ -1901,6 +2064,7 @@ fn finish<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &mut Vec<G
     slot.pdedup.reset();
     let rq = std::mem::take(&mut slot.rq);
     let rv = std::mem::take(&mut slot.rv);
+    let esc = std::mem::take(&mut slot.esc_rows);
     slot.view_wait.clear();
     slot.drop_trees();
     slot.look = None;
@@ -1924,7 +2088,7 @@ fn finish<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &mut Vec<G
         let records: Vec<ParkedRecord> = if cfg.record { records.into_iter().map(|h| ParkedRecord::park(h.unpack())).collect() } else { Vec::new() };
         let bytes = records.iter().map(|r| r.bytes()).sum::<usize>() as u64;
         let Done { gid, tag, n, steps, decisions, ext_moves, .. } = done;
-        parked.push(Parked { gid, tag, game: g, n, records, rq, rv, steps, decisions, ext_moves, payload, bytes, start });
+        parked.push(Parked { gid, tag, game: g, n, records, rq, rv, esc, steps, decisions, ext_moves, payload, bytes, start });
         return Ok(());
     }
     // (a near-tie branch point's game: its outcome as its records get it, for the branch's merge - only a game with a
@@ -1934,7 +2098,7 @@ fn finish<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &mut Vec<G
     } else {
         None
     };
-    let mut row = emit(cfg.record, sh.sample_rows.load(Ordering::Relaxed), &g, over, done, records, rq, &rv, samples);
+    let mut row = emit(cfg.record, sh.sample_rows.load(Ordering::Relaxed), &g, over, done, records, rq, &rv, &esc, samples);
     // (its branch's row follows from this slot: a records writer keeps the two in one file, docs/search.md 2.17)
     row.branched = fork.as_ref().is_some_and(|f| f.point.is_some());
     results.push(row);
@@ -1973,6 +2137,7 @@ fn finish_episode<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &m
     slot.pdedup.reset();
     let rq = std::mem::take(&mut slot.rq);
     let rv = std::mem::take(&mut slot.rv);
+    let esc = std::mem::take(&mut slot.esc_rows);
     let rs = resign.as_ref().map(|r| r.info());
     let loser = match rs.as_ref().filter(|_| resigned).map(|r| r.winner) {
         Some(Some(w)) => Some(1 - w as usize),
@@ -1984,7 +2149,10 @@ fn finish_episode<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &m
     if slot.trace.is_some() {
         slot.trace_setups.push(g.record_setup());
     }
-    let row = emit(cfg.record, true, &g, over, done, records, rq, &rv, &mut ch.samples);
+    // (the contest's escalated samples: this episode's, after the earlier episodes' samples)
+    let base = ch.samples.len() as u32;
+    let row = emit(cfg.record, true, &g, over, done, records, rq, &rv, &esc, &mut ch.samples);
+    ch.esc.extend(row.escalated.iter().map(|&i| base + i));
     // (an aborted episode's margin is never asked: `SearchGame::aborted`)
     let margins: Vec<f32> = if over { (0..n).map(|i| g.margin(i)).collect() } else { vec![0.0; n] };
     ch.steps += row.steps;
@@ -2048,6 +2216,7 @@ fn finish_episode<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, results: &m
                 branch: None,
                 start: slot.start_ix.take(),
                 neartie: None,
+                escalated: std::mem::take(&mut ch.esc),
                 branched: false,
                 resign: None,
                 abort_reason: abort,
@@ -2122,6 +2291,7 @@ fn spawn_branch<G: SearchGame>(sh: &Shared<G>, slot: &mut Slot<G>, gid: u32, mut
     slot.pdedup.reset();
     slot.rq.clear();
     slot.rv.clear();
+    slot.esc_rows.clear();
     slot.view_wait.clear();
     slot.pending = None;
     slot.ext_payload = None;
@@ -2209,7 +2379,8 @@ fn game_log<G: SearchGame>(sh: &Shared<G>, slot: &Slot<G>, g: &G, records: &[Hel
 ///
 /// A merged near-tie branch (`Done::outcome`, docs/search.md 2.11.1): its row's result and scores and its records' z
 /// and sc are its game's.
-pub(super) fn emit<G: SearchGame, S: FromHeld>(record: bool, rows: bool, g: &G, over: bool, mut d: Done, records: Vec<Held>, rq: Vec<Option<[f64; MAX_SEATS]>>, rv: &[(u32, f32)], samples: &mut Vec<S>) -> GameResult {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit<G: SearchGame, S: FromHeld>(record: bool, rows: bool, g: &G, over: bool, mut d: Done, records: Vec<Held>, rq: Vec<Option<[f64; MAX_SEATS]>>, rv: &[(u32, f32)], esc: &[u32], samples: &mut Vec<S>) -> GameResult {
     let n = d.n;
     let out = d.outcome.take();
     let res: [f32; MAX_SEATS] = match &out {
@@ -2237,6 +2408,7 @@ pub(super) fn emit<G: SearchGame, S: FromHeld>(record: bool, rows: bool, g: &G, 
         branch: d.branch,
         start: d.start,
         neartie: d.neartie,
+        escalated: if emit { esc.to_vec() } else { Vec::new() },
         branched: false,
         resign: d.resign,
         trace: d.trace,

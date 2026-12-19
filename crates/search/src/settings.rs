@@ -16,11 +16,11 @@
 //!   `bot` / `external`), branch's, starts'.
 use serde_json::{Map, Value};
 
-use crate::driver::{BranchCfg, BranchRule, DriverCfg, NearTie, FullRule, KeyKind, LeafView, NnSeat, PolicyTarget, RootSearch, SeatCfg, Select, StartsCfg, ViewTarget, BELIEF_CLIP};
+use crate::driver::{Escalate, BranchCfg, BranchRule, DriverCfg, NearTie, FullRule, KeyKind, LeafView, NnSeat, PolicyTarget, RootSearch, SeatCfg, Select, StartsCfg, ViewTarget, BELIEF_CLIP};
 use crate::lookahead::LookCfg;
 
 /// The settings of a network seat (each `NnSeat` field's key; docs/search.md 3).
-pub const SEAT_KEYS: &[&str] = &["key", "sims", "c_puct", "selfplay", "alpha", "eps", "temp_moves", "sims_fast", "sims_minor", "p_full", "chance_k", "margin_w", "redet", "policy_target", "cq_c_visit", "cq_c_scale", "select", "select_min_visits", "select_c_visit", "select_c_scale", "record", "root_min_visits", "root_min_visits_max_actions", "leaf_value_view", "view_samples", "view_sample_target", "belief_tilt", "belief_clip", "belief_mix", "belief_fast", "belief_tilts", "root_search", "gumbel_m", "gumbel_scale", "gumbel_c_visit", "gumbel_c_scale", "lookahead", "eval_cache", "resign_t", "resign_k", "resign_noresign", "cq_prior_w", "infoset_merge", "value_choice_worlds", "value_choice_temp", "p_full_rule", "p_full_floor", "p_full_shape", "p_full_u_mean", "value_q_tags"];
+pub const SEAT_KEYS: &[&str] = &["key", "sims", "c_puct", "selfplay", "alpha", "eps", "temp_moves", "sims_fast", "sims_minor", "p_full", "chance_k", "margin_w", "redet", "policy_target", "cq_c_visit", "cq_c_scale", "select", "select_min_visits", "select_c_visit", "select_c_scale", "record", "root_min_visits", "root_min_visits_max_actions", "leaf_value_view", "view_samples", "view_sample_target", "belief_tilt", "belief_clip", "belief_mix", "belief_fast", "belief_tilts", "root_search", "gumbel_m", "gumbel_scale", "gumbel_c_visit", "gumbel_c_scale", "lookahead", "eval_cache", "resign_t", "resign_k", "resign_noresign", "cq_prior_w", "infoset_merge", "value_choice_worlds", "value_choice_temp", "p_full_rule", "p_full_floor", "p_full_shape", "p_full_u_mean", "value_q_tags", "full_tags", "escalate"];
 
 /// The settings of a branch (docs/search.md 2.11) and of archive starts.
 pub const BRANCH_KEYS: &[&str] = &["p", "moves", "temp", "differ", "rule", "eps", "n_min", "p_min", "q_lo", "q_hi", "tags"];
@@ -200,6 +200,29 @@ fn tag_list(what: &str, v: &Value) -> Result<Vec<u16>, String> {
     a.iter().map(|x| x.as_u64().filter(|&t| t <= u16::MAX as u64).map(|t| t as u16).ok_or_else(|| format!("{what}: {x} is not a decision tag (an integer 0..=65535)"))).collect()
 }
 
+/// A seat's `full_tags` (docs/search.md 3.24): a list of decision tags -> sorted (a repeat refused).
+fn full_tags(v: &Value) -> Result<Vec<u16>, String> {
+    let mut out = tag_list("full_tags", v)?;
+    out.sort_unstable();
+    NnSeat::check_full_tags(&out)?;
+    Ok(out)
+}
+
+/// A seat's `escalate` (docs/search.md 3.25): an object {neglect, share, delta, samples} (defaults 1, 0, -, 4; delta
+/// required), null = off.
+fn escalate(v: &Value) -> Result<Escalate, String> {
+    let d = object("escalate", v)?;
+    for k in d.keys() {
+        if !["neglect", "share", "delta", "samples"].contains(&k.as_str()) {
+            return Err(format!("escalate: unknown key {k:?} (neglect, share, delta, samples)"));
+        }
+    }
+    let delta = opt(d, "delta").ok_or("escalate: delta is required (the trigger's margin, docs/search.md 3.25)")?;
+    let e = Escalate { neglect: get_u32(d, "neglect", 1)?, share: get_f64(d, "share", 0.0)?, delta: f64_of("escalate: delta", delta)?, samples: get_u32(d, "samples", 4)? };
+    e.check()?;
+    Ok(e)
+}
+
 /// A seat's `value_q_tags` (docs/search.md 3.23): a list of [tag, v] pairs -> sorted by tag (a repeat refused, every v
 /// in [0, 1]).
 fn value_q_tags(v: &Value) -> Result<Vec<(u16, f32)>, String> {
@@ -370,6 +393,10 @@ pub fn parse_seat(v: &Value, keys: &mut Vec<(String, KeyKind)>) -> Result<SeatCf
         p_full_rule,
         // outcome-weighted value targets at chosen decision classes (docs/search.md 3.23; absent: none)
         value_q_tags: opt(d, "value_q_tags").map(value_q_tags).transpose()?.unwrap_or_default(),
+        // full searches at chosen decision classes (docs/search.md 3.24; absent: none, the coin at every decision)
+        full_tags: opt(d, "full_tags").map(full_tags).transpose()?.unwrap_or_default(),
+        // the escalation trigger (docs/search.md 3.25; absent or null: off)
+        escalate: opt(d, "escalate").map(escalate).transpose()?,
     }))
 }
 

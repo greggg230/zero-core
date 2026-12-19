@@ -64,8 +64,9 @@ def rule_of(cfg):
     return str(cfg.get('selfplay_branch_rule', 'uniform') or 'uniform')
 
 
-def parse_tags(text):
-    """`selfplay_branch_tags` '2' / '2,43' -> sorted distinct ints in 0..65535; ValueError otherwise ('' -> [])."""
+def parse_tags(text, name='selfplay_branch_tags'):
+    """A run setting of decision tags (`selfplay_branch_tags`, `selfplay_full_tags`) '2' / '2,43' -> sorted distinct ints in
+    0..65535; ValueError otherwise ('' -> [])."""
     s = str(text or '').strip()
     if not s:
         return []
@@ -74,11 +75,11 @@ def parse_tags(text):
         try:
             t = int(part.strip())
         except ValueError:
-            raise ValueError(f'selfplay_branch_tags {text!r}: {part.strip()!r} is not a decision tag (an integer)') from None
+            raise ValueError(f'{name} {text!r}: {part.strip()!r} is not a decision tag (an integer)') from None
         if not 0 <= t <= 0xFFFF:
-            raise ValueError(f'selfplay_branch_tags {text!r}: {t} is not in 0..65535')
+            raise ValueError(f'{name} {text!r}: {t} is not in 0..65535')
         if t in out:
-            raise ValueError(f'selfplay_branch_tags {text!r}: {t} given twice')
+            raise ValueError(f'{name} {text!r}: {t} given twice')
         out.append(t)
     return sorted(out)
 

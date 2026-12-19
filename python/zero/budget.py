@@ -95,14 +95,19 @@ def summary(st, st0=None):
     3.21) -> None without capped decisions, else {decisions, full, full_share, sims_per_decision, f_mean (the mean
     chance of a full search: p_full for the coin), g_mean (the mean of g(u): u for the coin), changed (the share of
     the recorded targets whose argmax is not the prior's argmax), targets}."""
-    d = {k: st.get(k, 0) - (st0 or {}).get(k, 0) for k in CAP}
+    # (cap_forced: in the stats only with selfplay_full_tags forcing a full search, docs/az.md 91)
+    d = {k: st.get(k, 0) - (st0 or {}).get(k, 0) for k in CAP + ('cap_forced',)}
     n = d['cap_decisions']
     if n <= 0:
         return None
-    return {'decisions': n, 'full': d['cap_full'], 'full_share': round(d['cap_full'] / n, 4),
+    out = {'decisions': n, 'full': d['cap_full'], 'full_share': round(d['cap_full'] / n, 4),
             'sims_per_decision': round(d['cap_sims'] / n, 3), 'f_mean': round(d['cap_f_e6'] * 1e-6 / n, 4),
             'g_mean': round(d['cap_g_e6'] * 1e-6 / n, 4), 'changed': round(d['cap_changed'] / max(1, d['cap_targets']), 4),
             'targets': d['cap_targets']}
+    if d['cap_forced'] > 0:
+        # (full searches selfplay_full_tags forced where the coin drew a fast one: docs/az.md 91)
+        out.update(forced=d['cap_forced'], forced_share=round(d['cap_forced'] / n, 5))
+    return out
 
 
 def fmt(s, cfg):
@@ -112,7 +117,9 @@ def fmt(s, cfg):
             f"{100 * s['f_mean']:.1f}%, p_full {100 * float(cfg.get('p_full', 0)):.1f}%), "
             f"{s['sims_per_decision']:.2f} sims per decision, mean g(u) {s['g_mean']:.4f}"
             + (f" (p_full_u_mean {float(cfg.get('p_full_u_mean') or 0):.4f})" if rule != 'random' else '')
-            + f", targets off the prior's argmax {100 * s['changed']:.1f}%")
+            + f", targets off the prior's argmax {100 * s['changed']:.1f}%"
+            + (f", forced full by selfplay_full_tags {s['forced']} ({100 * s['forced_share']:.2f}% of the decisions)"
+               if s.get('forced') else ''))
     return line
 
 

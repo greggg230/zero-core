@@ -610,17 +610,72 @@ pub struct NnSeat {
     /// value_q q is (1 - value_q v) z + value_q v q there: v scales value_q. v 0: q = z, the outcome alone; v 1: as
     /// without. A recording self-play seat's setting.
     pub value_q_tags: Vec<(u16, f32)>,
+    /// Full searches at chosen decision classes (docs/search.md 3.24; empty, the default: none): `SearchGame::decision_tag`
+    /// values, sorted, each once. A playout-cap self-play seat (`sims_fast`) searches every decision of a listed class
+    /// with its full budget - `sims`, the root noise, recorded - instead of the coin's draw (the coin is drawn all the
+    /// same, so the random streams do not move); every other decision keeps the coin. A minor decision keeps its own
+    /// budget. Search budget only: the move and its target come from the search as at any full search.
+    pub full_tags: Vec<u16>,
+    /// The escalation trigger (docs/search.md 3.25; None, the default: off). A playout-cap self-play seat's fast search
+    /// (the coin's draw, not minor) is checked once it is done: every neglected root option - visits <= `neglect`, or a
+    /// visit share below `share` - other than the search's move (argmax N, P0) is valued one step from the root (its Q
+    /// when visited, else one walk; `samples` walks when its move meets chance), and when one's value is at least the
+    /// move's Q - `delta` the fast search is dropped and the decision searched again as a full one (`sims`, the root
+    /// noise, recorded, its rows flagged `GameResult::escalated`).
+    pub escalate: Option<Escalate>,
+}
+
+/// The escalation trigger's settings (`NnSeat::escalate`, docs/search.md 3.25).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Escalate {
+    /// A root option is neglected with at most this many visits of the fast search (its forced walks left out) ...
+    pub neglect: u32,
+    /// ... or a share of its visits below this (0: the count alone).
+    pub share: f64,
+    /// The trigger: a neglected option's one-step value >= the move's Q - delta (the decider's utility).
+    pub delta: f64,
+    /// Walks valuing a neglected option whose move meets chance (an outcome key under it); 1 otherwise.
+    pub samples: u32,
+}
+
+impl Escalate {
+    /// The settings' check (`parse_seat`, `Driver::new`).
+    pub fn check(&self) -> Result<(), String> {
+        if !(self.share.is_finite() && (0.0..=1.0).contains(&self.share)) {
+            return Err(format!("escalate: neglect_share {} is not in [0, 1]", self.share));
+        }
+        if !self.delta.is_finite() {
+            return Err(format!("escalate: delta {} is not finite", self.delta));
+        }
+        if self.samples == 0 || self.samples > 64 {
+            return Err(format!("escalate: samples {} is not in 1..=64", self.samples));
+        }
+        Ok(())
+    }
 }
 
 impl NnSeat {
     /// Evaluation seat defaults.
     pub fn eval(key: u16, sims: u32) -> NnSeat {
-        NnSeat { key, sims, c_puct: 1.0, selfplay: false, alpha: 0.3, eps: 0.25, temp_moves: 30, sims_fast: None, p_full: 1.0, sims_minor: None, chance_k: 0, margin_w: 0.0, redet: true, policy_target: PolicyTarget::Visits, select: Select::Visits, record: true, root_min_visits: 0, root_min_visits_max_actions: 4, leaf_value_view: LeafView::Mover, view_samples: 0.0, view_target: ViewTarget::NextQ, belief_tilt: 0.0, belief_clip: BELIEF_CLIP, belief_mix: 0.0, belief_fast: false, belief_tilts: Vec::new(), root_search: RootSearch::Puct, look: None, eval_cache: 0, resign_t: 0.0, resign_k: 5, resign_noresign: 0.1, infoset_merge: false, value_choice_worlds: 0, value_choice_temp: 0.0, p_full_rule: FullRule::Random, value_q_tags: Vec::new() }
+        NnSeat { key, sims, c_puct: 1.0, selfplay: false, alpha: 0.3, eps: 0.25, temp_moves: 30, sims_fast: None, p_full: 1.0, sims_minor: None, chance_k: 0, margin_w: 0.0, redet: true, policy_target: PolicyTarget::Visits, select: Select::Visits, record: true, root_min_visits: 0, root_min_visits_max_actions: 4, leaf_value_view: LeafView::Mover, view_samples: 0.0, view_target: ViewTarget::NextQ, belief_tilt: 0.0, belief_clip: BELIEF_CLIP, belief_mix: 0.0, belief_fast: false, belief_tilts: Vec::new(), root_search: RootSearch::Puct, look: None, eval_cache: 0, resign_t: 0.0, resign_k: 5, resign_noresign: 0.1, infoset_merge: false, value_choice_worlds: 0, value_choice_temp: 0.0, p_full_rule: FullRule::Random, value_q_tags: Vec::new(), full_tags: Vec::new(), escalate: None }
     }
 
     /// The value target's v of a record at a decision of class `tag` (`value_q_tags`), None for a class not listed.
     pub fn value_q_of(&self, tag: u16) -> Option<f32> {
         self.value_q_tags.binary_search_by_key(&tag, |t| t.0).ok().map(|i| self.value_q_tags[i].1)
+    }
+
+    /// Whether a decision of class `tag` gets the full search whatever the playout cap's coin says (`full_tags`).
+    pub fn full_forced(&self, tag: u16) -> bool {
+        !self.full_tags.is_empty() && self.full_tags.binary_search(&tag).is_ok()
+    }
+
+    /// `full_tags`' check (`parse_seat`, `Driver::new`): sorted, each tag once.
+    pub fn check_full_tags(t: &[u16]) -> Result<(), String> {
+        if t.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("full_tags: a tag listed twice or out of order (each tag once, sorted)".into());
+        }
+        Ok(())
     }
 
     /// `value_q_tags`' check (`parse_seat`, `Driver::new`): sorted by tag, each once, every v finite in [0, 1].
@@ -1080,6 +1135,10 @@ pub struct GameResult {
     /// Near-tie branches (`BranchRule::NearTie`, docs/search.md 2.11.1): the game's eligible decisions (whether or
     /// not it drew a branch); None for a branch and for every game of a driver without the near-tie rule.
     pub neartie: Option<u32>,
+    /// The escalation trigger (`NnSeat::escalate`, docs/search.md 3.25): the indices among the game's samples (its row's
+    /// `samples`, in order) of those recorded by an escalated search - the full searches the trigger chose, not the
+    /// coin; empty for every other game.
+    pub escalated: Vec<u32>,
     /// The game spawned a branch (`DriverCfg::branch`): its branch's row follows from the same slot (a records
     /// writer keeps the two together, docs/search.md 2.17). False for every other game.
     pub branched: bool,
@@ -1924,6 +1983,7 @@ struct Parked<G: SearchGame> {
     records: Vec<ParkedRecord>,
     rq: Vec<Option<[f64; MAX_SEATS]>>,
     rv: Vec<(u32, f32)>,
+    esc: Vec<u32>,
     steps: u64,
     decisions: u32,
     ext_moves: u32,
@@ -2110,6 +2170,17 @@ struct Slot<G: SearchGame> {
     cap_draw: f64,
     budget_pending: bool,
     cap_f: f64,
+    /// This search's full budget was forced by the seat's `full_tags` (docs/search.md 3.24) where the coin drew a fast
+    /// one (under `FullRule::PriorUncertainty`, whose chance needs the root's priors: every forced one).
+    forced: bool,
+    /// The escalation trigger's check of the current decision (docs/search.md 3.25), and whether its search is an
+    /// escalated one.
+    esc: worker::Esc,
+    escalated: bool,
+    /// The probe walks of the current search (added to its target; not its budget: `cap_sims` leaves them out).
+    esc_extra: u32,
+    /// The game's records made by escalated searches (their indices, `GameResult::escalated`).
+    esc_rows: Vec<u32>,
     /// The current decision is minor (searched with `sims_minor`).
     minor: bool,
     /// The current search takes the root's belief (`NnSeat::takes_belief`, docs/search.md 3.8).
@@ -2201,6 +2272,8 @@ struct Slot<G: SearchGame> {
 struct Chain {
     episodes: Vec<EpisodeRow>,
     samples: Vec<Held>,
+    /// The escalated samples' indices among `samples` (`GameResult::escalated`).
+    esc: Vec<u32>,
     steps: u64,
     decisions: u32,
     ext_moves: u32,
@@ -2227,6 +2300,11 @@ impl<G: SearchGame> Slot<G> {
             cap_draw: 0.0,
             budget_pending: false,
             cap_f: 0.0,
+            forced: false,
+            esc: worker::Esc::Off,
+            escalated: false,
+            esc_extra: 0,
+            esc_rows: Vec::new(),
             minor: false,
             belief: false,
             decisions: 0,
@@ -2387,6 +2465,15 @@ struct Counters {
     cap_f_e6: AtomicU64,
     cap_changed: AtomicU64,
     cap_targets: AtomicU64,
+    /// Full searches forced by `full_tags` (docs/search.md 3.24) where the coin drew a fast one.
+    cap_forced: AtomicU64,
+    /// The escalation trigger (docs/search.md 3.25): checked fast searches, escalated ones, probe walks, the dropped fast
+    /// searches' simulations; per decision class (`SearchGame::decision_tag`, by tag) the checked and escalated ones.
+    esc_checked: AtomicU64,
+    esc_triggered: AtomicU64,
+    esc_walks: AtomicU64,
+    esc_dropped_sims: AtomicU64,
+    esc_tags: Mutex<std::collections::BTreeMap<u16, (u64, u64)>>,
     /// Value choices made (docs/search.md 3.17) and their lookaheads' rows.
     value_choices: AtomicU64,
     value_choice_rows: AtomicU64,
@@ -2672,6 +2759,18 @@ pub struct DriverStats {
     pub cap_f_e6: u64,
     pub cap_changed: u64,
     pub cap_targets: u64,
+    /// Of `cap_full`, the full searches `full_tags` forced where the coin drew a fast one (docs/search.md 3.24): the
+    /// extra full-search share is cap_forced / cap_decisions.
+    pub cap_forced: u64,
+    /// The escalation trigger (docs/search.md 3.25): fast searches checked, escalated (each then a full search, in
+    /// `cap_full`: the extra full-search share is esc_triggered / cap_decisions), the probe walks (one network row each,
+    /// two with root-view value rows) and the dropped fast searches' simulations (probe walks included); per decision
+    /// class (tag, checked, escalated).
+    pub esc_checked: u64,
+    pub esc_triggered: u64,
+    pub esc_walks: u64,
+    pub esc_dropped_sims: u64,
+    pub esc_tags: Vec<(u16, u64, u64)>,
 }
 
 /// The games in progress.
@@ -2802,6 +2901,24 @@ impl<G: SearchGame> Driver<G> {
                     NnSeat::check_value_q_tags(&n.value_q_tags)?;
                     if !n.value_q_tags.is_empty() && !(cfg.record && n.selfplay && n.record) {
                         return Err("value_q_tags: a recording self-play seat's setting (this seat records nothing)".into());
+                    }
+                    // full searches at chosen decision classes (docs/search.md 3.24): a playout-cap self-play seat's
+                    NnSeat::check_full_tags(&n.full_tags)?;
+                    if !n.full_tags.is_empty() && !(n.selfplay && n.sims_fast.is_some()) {
+                        return Err("full_tags: a playout-cap self-play seat's setting (sims_fast; without it every search is full)".into());
+                    }
+                    // the escalation trigger (docs/search.md 3.25): a playout-cap self-play seat's, PUCT at the root
+                    if let Some(e) = &n.escalate {
+                        e.check()?;
+                        if !(n.selfplay && n.sims_fast.is_some()) {
+                            return Err("escalate: a playout-cap self-play seat's setting (sims_fast; without it every search is full)".into());
+                        }
+                        if n.root_search != RootSearch::Puct {
+                            return Err("escalate: not built for the Gumbel root search (its schedule picks the root walks)".into());
+                        }
+                        if n.look.is_some() {
+                            return Err("escalate: not built for a lookahead seat (the lookahead decides every decision)".into());
+                        }
                     }
                     if n.value_choice_worlds > 0 && n.look.is_some() {
                         return Err("value_choice_worlds: not built for a lookahead seat (the lookahead decides every decision)".into());
@@ -3419,7 +3536,7 @@ impl<G: SearchGame> Driver<G> {
         let records: Vec<Held> = p.records.into_iter().map(|r| Held::pack(r.unpark())).collect();
         let cfg = &self.sh.cfg;
         let mut samples = Vec::new();
-        let row = catch_unwind(AssertUnwindSafe(|| worker::emit(cfg.record, self.sh.sample_rows.load(Ordering::Relaxed), &p.game, true, done, records, p.rq, &p.rv, &mut samples)))
+        let row = catch_unwind(AssertUnwindSafe(|| worker::emit(cfg.record, self.sh.sample_rows.load(Ordering::Relaxed), &p.game, true, done, records, p.rq, &p.rv, &p.esc, &mut samples)))
             .map_err(|pn| format!("game {gid} (driver seed {seed}): its outcome after resolve panicked: {}", worker::panic_msg(pn)))?;
         self.results.push(row);
         self.samples.append(&mut samples);
@@ -3596,6 +3713,12 @@ impl<G: SearchGame> Driver<G> {
             cap_f_e6: c.cap_f_e6.load(Ordering::Relaxed),
             cap_changed: c.cap_changed.load(Ordering::Relaxed),
             cap_targets: c.cap_targets.load(Ordering::Relaxed),
+            cap_forced: c.cap_forced.load(Ordering::Relaxed),
+            esc_checked: c.esc_checked.load(Ordering::Relaxed),
+            esc_triggered: c.esc_triggered.load(Ordering::Relaxed),
+            esc_walks: c.esc_walks.load(Ordering::Relaxed),
+            esc_dropped_sims: c.esc_dropped_sims.load(Ordering::Relaxed),
+            esc_tags: lock(&c.esc_tags).iter().map(|(&t, &(a, b))| (t, a, b)).collect(),
         }
     }
 

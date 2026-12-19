@@ -126,6 +126,11 @@ settings a run has not stored yet; a run directory keeps its settings across cod
 | `train_static` | 0 | 1 = a token network trains through its static forward (`TokenNet.forward_static`, the inference graphs': each batch one chunk of its longest row's tokens, no host sync) with a fused AdamW on CUDA, and a sparse window's batches travel as their non-zeros (dense on the device): the same batches and losses, the updates up to float32 rounding; ~2.8x a step on MTG Zero's Delver network (10.9). Another network is refused |
 | `value_q`, `value_q_warmup`, `margin_loss_w` | 0.5, 5, 0.5 | value target blend with the root search estimate; margin loss weight |
 | `value_q_tags` | '' | outcome-weighted value targets (section 89, docs/search.md 3.23): 'tag:v,...' (v in [0, 1]) - the self-play records at those decision classes get q = (1 - v) z + v q, so value_q is scaled by v there ('2:0': MTG Zero's keep / mulligan decision learns from the outcome alone); '' = off |
+| `selfplay_full_tags` | '' | full searches at chosen decision classes (section 91, docs/search.md 3.24): '2' / '2,43' - a playout-cap self-play seat searches every decision of those classes (`SearchGame::decision_tag`) with the full budget (sims, root noise, recorded) whatever the coin says; '' = off |
+| `selfplay_escalate` | 0 | the escalation trigger (section 92, docs/search.md 3.25): 1 = a fast self-play search whose neglected root option is valued one step at >= the move's Q - `escalate_delta` is searched again as a full one (recorded, flagged); 0 = off |
+| `escalate_neglect`, `escalate_neglect_share` | 1, 0.0 | the trigger's neglected options: visits (forced walks left out) <= this, or a visit share below this (section 92) |
+| `escalate_delta` | 0.0 | the trigger's margin, in the decider's utility (section 92) |
+| `escalate_samples` | 4 | the trigger's walks valuing a neglected option whose move met chance (section 92) |
 | `yardstick` | heuristic | the Elo anchor (1000): a built-in bot or `ext:<name>` (toy: `ext:toyheur`; Caverna, Glass Road: `ext:jsbot`) |
 | `eval_games`, `eval_sims`, `eval_random_games`, `eval_every` | 200, 32, 50, 1 | evaluation vs the yardstick and vs random (`eval_random_games` 0: no random match; the reference games still rate the random bot unless `ref_games` is 0) |
 | `elo_games`, `ref_games` | 100, 400 | games per Elo match (checkpoints 1, 2, 4 ... 32 evaluations back, i.e. x `eval_every` iterations; or `elo_offsets`; 0 = no checkpoint-vs-checkpoint matches, with `elo_anchors` the anchor games only: 56.2); random vs yardstick reference games (once per Elo pool) |
@@ -11352,3 +11357,95 @@ general line (its ENGINE.md 292), reports its games/h against its 'mover' predec
 key; any run config keeps its values, one lacking the keys (or `{'preset': ...}`) resolves to 'mover' / 0, flags given
 at a restart still change them; the start's note and fork_run's. The runs' behaviour is section 16's (unchanged code); the gates of MTG
 Zero's ENGINE.md 292 (optin-core, repin, farm release) ran on it.
+
+## 91. Full searches at chosen decision classes (`selfplay_full_tags`; MTG Zero's EoE mulligans, 2026-12-19)
+
+### 91.1 Why
+
+The playout cap (section 60) searches a share `p_full` of self-play's decisions fully and the rest with `sims_fast`
+simulations, no root noise, not recorded. A decision a game meets once or twice - MTG Zero's keep / mulligan - then
+gets few full searches, and a full search moves only a few visits off the prior from the noise: a hand whose prior
+puts 1-5% on the other option keeps a recorded target under 5%, and the prior never moves.
+
+### 91.2 What it does
+
+`selfplay_full_tags` '2' / '2,43' (zero/fulltags.py; the seat key `full_tags`, docs/search.md 3.24): every decision of
+a listed class (`SearchGame::decision_tag`; MTG Zero: 1 + DecisionKind, the keep / mulligan 2) is searched with the full
+budget - `sims`, root noise, recorded - whatever the coin says; every other decision keeps the coin. The coin is drawn
+all the same, so the random streams do not move. Search budget only: no option is preferred. A playout-cap self-play
+seat's setting (`sims_fast`; refused otherwise, and for a co-training resolver); evaluations never carry it.
+
+**Off by default** ('': no seat key, the seat of before). The budget metrics count the forced full searches
+(`budget.forced`, the stats' `cap_forced`). Remote self-play: a Python worker's hello reports it (`full_tags`) and a
+checkout without it is refused; the farm's native worker reads it as a play setting (an older build calls it unknown and
+refuses).
+
+### 91.3 Tests and checks
+
+`driver::tests::escalate::full_tags_*` (every decision of a listed class recorded, the coin's elsewhere, reproducible at
+any thread / group layout; a class the game never has plays the games, records and counters of before; the settings
+refused), `settings` parse tests, the worker's `full_tags_and_escalate_are_the_python_drivers`, tests/test_escalate.py.
+Built for MTG Zero's eoe5 and left off there in favour of section 92 (the user, 2026-12-19).
+
+## 92. The escalation trigger: a fast self-play search that contradicts the network is searched again in full (`selfplay_escalate`; MTG Zero's EoE line, 2026-12-19)
+
+### 92.1 Why
+
+A fast search (`sims_fast` 16) follows the prior: an option the prior puts at a few percent gets no visit or one,
+whatever it is worth. Where the network's policy and its value head disagree - the value of an option the policy
+neglects is as high as the move's - no recorded search ever looks, and the policy keeps the blind spot (MTG Zero's EoE
+kept 1-land sevens 94% of the time, winning 33%). Section 91 spends full searches on a chosen class; this trigger
+finds such decisions in any class, from the network's own contradiction.
+
+### 92.2 What it does
+
+`selfplay_escalate` 1 (zero/escalate.py; the seat key `escalate` {neglect, share, delta, samples}; docs/search.md 3.25
+has the driver's exact rule):
+
+1. A playout-cap self-play seat's fast search (the coin drew it; not a minor decision, not a branch's deviation) is
+   checked once it is done. Its move is argmax (visits, P0); a root option other than the move is **neglected** when
+   its visits are at most `escalate_neglect` (1), or below `escalate_neglect_share` of the visits (0: the count alone).
+2. Each neglected option is valued **one step** from the root, in the decider's utility (root view in a
+   hidden-information game, section 90): Q from its visits when it has them; else one **probe walk** through it,
+   `escalate_samples` (4) walks when its move meets chance (the tree saw an outcome key under it), averaged. A probe walk
+   is a forced walk (counted per option as the root floor's are): the visit-based outputs leave it out, so a decision
+   that does not escalate decides as without the trigger.
+3. When a neglected option's value is at least the move's Q - `escalate_delta`, the fast search is **dropped** and the
+   decision searched as a full one from a fresh root: `sims`, the root noise, the full search's belief and root floor,
+   recorded. Its rows are **flagged**: the result row's and the game record's `escalated` (the indices of the game's
+   samples an escalated search recorded); the coin's full searches are not.
+
+A PUCT self-play seat with a playout cap only (refused with the Gumbel root search, a lookahead seat, without
+`sims_fast`, for a co-training resolver); evaluations never carry it. **Off by default** (0: no seat key, the seat of
+before). Remote self-play: a Python worker's hello reports it (`escalate`) and a checkout without it is refused; the
+farm's native worker reads its five settings as play settings (an older build calls them unknown and refuses).
+
+**Selection effect.** The recorded rows are no longer the coin's share of the decisions: on top of it come the decisions
+where the value contradicts the policy - each a correct full search (its target the search's, nothing preferred), but
+such decisions are over-represented in the training data against the coin alone, and a policy trained on them sees
+them more often than play does. Every escalated row is flagged so the share can be measured and, if needed, reweighted.
+
+**Telemetry**: the driver's stats `esc_checked`, `esc_triggered`, `esc_walks`, `esc_dropped_sims` and `esc_tags` (by
+decision class: checked, escalated); the run's metrics `selfplay.escalate` (checked, escalated, rate, `extra_full_share`
+= escalated / capped decisions, probe walks, dropped simulations, by tag) and the log line `iter N escalation: ...`
+(this machine's driver: the farm's workers count their own).
+
+### 92.3 Costs
+
+Per checked fast search: its probe walks (one network row each, with root view a value row too) and, when it escalates,
+the dropped fast search's simulations plus a full search. Measured on MTG Zero's EoE line at eoe5's start (92.5).
+
+### 92.4 Tests and checks
+
+`driver::tests::escalate` on keep-or-mulligan (`Mull`: KEEP's prior 0.999, a mulligan worth ~0.16 more than keeping a
+bad hand): fast searches never visit MULL; at delta 0 exactly the bad hands' decisions escalate (4 probe walks each: the
+mulligan meets chance), each recorded and flagged, the budget counters without the probe walks; delta 0.35 escalates
+every decision; samples 1 one walk; a trigger that never fires decides, records and counts as without it (the probe
+walks the only extra simulations); the settings refused; reproducible at any thread / group layout.
+`escalate_settings_parse`, the worker's `full_tags_and_escalate_are_the_python_drivers`, tests/test_escalate.py (run
+settings, seat keys, fingerprints, the bindings' stats and flags, the summary). The bindings' tree exposes the probe
+(`probe_root`, `root_nouts`) for analysis tools.
+
+### 92.5 Measured
+
+PENDING_CALIBRATION

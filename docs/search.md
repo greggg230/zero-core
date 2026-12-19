@@ -2632,6 +2632,47 @@ q at v 0 / 0.5 / 1; an empty list is off byte for byte), `a_kind_branchs_later_r
 `value_q_tags_are_checked`; `settings::tests::value_q_tags_pairs`; tests/test_kind_branches.py (the bindings, the
 records' replay, a rolling run's shards).
 
+### 3.24 Full searches at chosen decision classes (`full_tags`; MTG Zero's EoE mulligans, 2026-12-19)
+
+A playout-cap self-play seat's `full_tags` (`NnSeat::full_tags`; [tag, ...] sorted, each once; absent or empty: none,
+the seat of before; docs/az.md 91 has the why and the run setting): at `worker::start`, after the coin is drawn as
+always (the streams do not move), a decision whose `SearchGame::decision_tag` is listed takes the full budget - `sims`
+(the game's divisor applied), the root noise, the full search's belief and floor, recorded - whatever the coin said; a
+minor decision keeps its own budget. Under `FullRule::PriorUncertainty` such a decision is full at once (no
+`budget_pending`). The counters: `cap_forced`, the forced full searches where the coin drew a fast one (every one under
+the prior rule). Refused on a seat without `sims_fast` or not self-play.
+
+### 3.25 The escalation trigger (`escalate`; MTG Zero's EoE line, 2026-12-19)
+
+A playout-cap self-play seat's `escalate` (`NnSeat::escalate`, `Escalate {neglect, share, delta, samples}`; None: off,
+the seat of before; docs/az.md 92 has the why and the run settings). In the worker's step, when a search reaches its
+target (`worker::escalate`, before `decide`), a search of the seat that is fast (not full, not minor, not a branch's
+deviation, its root expanded) is checked once:
+
+* n0 = the root's visits without forced walks (`Tree::root_visits_pruned`); the move b = `argmax_visits(n0, P0)`; the
+  candidates: every option i != b with n0[i] <= neglect or n0[i] < share x sum(n0). Fewer than 2 options: no check.
+* Probe walks, one per step of the search loop: the first candidate short of its walks - 1, or `samples` when
+  `Tree::nouts(root, i)` > 0 (its move met chance) - is walked (`Tree::probe_root(i)`: the next simulation takes option
+  i at the root; the walk is a forced walk, `root_forced` / `root_win_pruned` count it as the floor's, so `pruning()`
+  holds and every visit-based output - temperature sampling, the 'visits' move rule and target, the root value q -
+  leaves it out). The walks are added to the search's target (`cap_sims` leaves them out) and bounded by candidates x
+  samples (a lost walk is not waited for).
+* Q_i = W_i / N_i (the decider's utility, every visit); the trigger fires when some candidate's Q_i >= Q_b - delta.
+  Not firing: `decide` as without the trigger. Firing: the tree is reset (a fresh root of the same decision,
+  `set_merge` as at a start), the search becomes full - target `sims` (the divisor applied), the root noise at the
+  fresh root's evaluation (`apply_eval`), the full search's belief, the root floor (`root_floor`) - and runs from 0
+  simulations; its records are `slot.esc_rows` (the decider's and its value-only rows' indices), carried as
+  `GameResult::escalated` (indices among the row's samples; a chained contest's offset by the earlier episodes'), into
+  the farm record (`record::game_json` key `escalated`, present only then) and the game database (`gamerec`).
+
+The probe walks draw from the search stream (`search_rng`) like any walk, so later searches of a game see other worlds
+than without the trigger; a never-firing trigger decides every decision on the same visits. Counters (`DriverStats`):
+`esc_checked`, `esc_triggered`, `esc_walks`, `esc_dropped_sims` (the dropped searches' simulations, probe walks
+included), `esc_tags` [(tag, checked, escalated)]. Refused: without `sims_fast` or self-play, with the Gumbel root
+search, on a lookahead seat. Bindings: `SearchTree.probe_root(i)`, `root_nouts`.
+
+Tests: `driver::tests::escalate` (docs/az.md 92.4).
+
 ## 4. Bindings and registering a game
 
 A game's binding crate (`py/` in the game repo, a `cdylib` named `<pkg>_py`) is one macro call:

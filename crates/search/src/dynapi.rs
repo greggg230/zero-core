@@ -379,6 +379,10 @@ pub trait DynTree: Send + Sync {
     fn root_forced(&self) -> Vec<u32>;
     fn root_visits_pruned(&self) -> Vec<u32>;
     fn root_win_pruned(&self) -> Option<Vec<f64>>;
+    /// The escalation trigger's probe (`Tree::probe_root`, docs/search.md 3.25): the next simulation takes root option
+    /// `i`, counted as forced; per root option, the chance keys sampled through it (`Tree::nouts`).
+    fn probe_root(&mut self, i: usize) -> Result<(), String>;
+    fn root_nouts(&self) -> Vec<u32>;
     /// The Gumbel root search from now on (`Tree::set_gumbel`, docs/search.md 3.7) or off
     /// (`clear_gumbel`); its move (`gumbel_choose`: None when off), root value (`gumbel_q`), this
     /// search's walks per root option, its noise and its schedule.
@@ -581,6 +585,18 @@ impl<G: SearchGame> DynTree for TreeBox<G> {
     }
     fn root_win_pruned(&self) -> Option<Vec<f64>> {
         self.t.root_win_pruned().map(|w| w[..self.t.n].to_vec())
+    }
+    fn probe_root(&mut self, i: usize) -> Result<(), String> {
+        let k = self.t.acts(self.t.root).len();
+        if !self.t.expanded(self.t.root) || i >= k {
+            return Err(format!("probe_root: option {i} of an expanded root of {k}"));
+        }
+        self.t.probe_root(i);
+        Ok(())
+    }
+    fn root_nouts(&self) -> Vec<u32> {
+        let r = self.t.root;
+        (0..self.t.acts(r).len()).map(|i| self.t.nouts(r, i)).collect()
     }
     fn set_gumbel(&mut self, m: u32, budget: u32, noise: &[f64], c_visit: f64, c_scale: f64) -> Result<(), String> {
         let k = self.t.acts(self.t.root).len();

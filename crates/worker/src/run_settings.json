@@ -342,6 +342,30 @@
    "class": "trainer",
    "why": "training targets"
   },
+  "selfplay_escalate": {
+   "class": "play",
+   "why": "the escalation trigger: the self-play seat's escalate, a fast search re-searched as a full one when a neglected root option's one-step value is near the move's (settings.rs escalate_keys; docs/az.md 92, docs/search.md 3.25)"
+  },
+  "escalate_neglect": {
+   "class": "play",
+   "why": "the escalation trigger's neglect threshold (visits): the seat's escalate.neglect (docs/az.md 92)"
+  },
+  "escalate_neglect_share": {
+   "class": "play",
+   "why": "the escalation trigger's neglect threshold (visit share): the seat's escalate.share (docs/az.md 92)"
+  },
+  "escalate_delta": {
+   "class": "play",
+   "why": "the escalation trigger's margin: the seat's escalate.delta (docs/az.md 92)"
+  },
+  "escalate_samples": {
+   "class": "play",
+   "why": "the escalation trigger's walks through chance: the seat's escalate.samples (docs/az.md 92)"
+  },
+  "selfplay_full_tags": {
+   "class": "play",
+   "why": "full searches at chosen decision classes: the self-play seat's full_tags, the playout cap's full budget at those decisions (settings.rs full_tags; docs/az.md 91, docs/search.md 3.24)"
+  },
   "value_q_tags": {
    "class": "play",
    "why": "outcome-weighted value targets at chosen decision classes: the self-play seat's value_q_tags, written into the records' q by the driver (settings.rs value_q_tags; docs/az.md 89, docs/search.md 3.23)"

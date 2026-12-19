@@ -460,6 +460,8 @@ pub struct Tree<G: SearchGame> {
     forced_n: u32,
     /// The root option of the walk in flight if the floor forced it (NIL: not forced).
     walk_forced: u32,
+    /// The root option the next walk takes (`probe_root`, docs/search.md 3.25; NIL: none): counted as forced.
+    probe_next: u32,
     /// The root's belief of the current search (`set_belief`; None: every world dealt uniformly)
     /// and the share of its simulations still dealt uniformly.
     belief: Option<Belief>,
@@ -501,6 +503,7 @@ impl<G: SearchGame> Default for Tree<G> {
             forced_win: [0.0; MAX_SEATS],
             forced_n: 0,
             walk_forced: NIL,
+            probe_next: NIL,
             belief: None,
             belief_mix: 0.0,
             gumbel: None,
@@ -576,6 +579,7 @@ impl<G: SearchGame> Tree<G> {
         self.forced_win = [0.0; MAX_SEATS];
         self.forced_n = 0;
         self.walk_forced = NIL;
+        self.probe_next = NIL;
     }
 
     /// The root minimum visits of the current search (0 = off).
@@ -586,6 +590,24 @@ impl<G: SearchGame> Tree<G> {
     /// Per root option: the forced walks of this search (empty when the floor is off).
     pub fn root_forced(&self) -> &[u32] {
         &self.forced
+    }
+
+    /// The next walk takes root option `i` whatever PUCT says (the escalation trigger's probe, docs/search.md 3.25):
+    /// a forced walk - counted per option as the floor's are (`root_forced`), so the visit-based outputs leave it out
+    /// (`pruning`), also with the floor off. `set_root_min` clears it.
+    pub fn probe_root(&mut self, i: usize) {
+        let k = self.nodes[self.root as usize].nacts as usize;
+        assert!(i < k, "probe_root: option {i} of {k}");
+        if self.forced.is_empty() {
+            self.forced.resize(k, 0);
+        }
+        self.probe_next = i as u32;
+    }
+
+    /// The search has forced walks to leave out of its visit-based outputs: the floor is on (`root_min` > 0) or a probe
+    /// was backed up (`probe_root`). False: the visits are PUCT's alone.
+    pub fn pruning(&self) -> bool {
+        self.root_min > 0 || self.forced_n > 0
     }
 
     /// The root's visit counts without this search's forced walks (N_i - forced_i; the visit
@@ -946,6 +968,11 @@ impl<G: SearchGame> Tree<G> {
         }
         out
     }
+    /// The number of chance keys sampled through (node, option i) (`outs`' length: its move met chance; a terminal's
+    /// included).
+    pub fn nouts(&self, node: u32, i: usize) -> u32 {
+        self.stats_of(node).get(i).map_or(0, |s| s.nouts)
+    }
     /// Chance keys sampled through (node, option i), oldest first (repeats kept).
     pub fn outs(&self, node: u32, i: usize) -> Vec<Vec<u64>> {
         let mut v = Vec::new();
@@ -1149,7 +1176,13 @@ impl<G: SearchGame> Tree<G> {
             }
             // (a merged tree's node of another seat: subset-armed over this world's options, sc.legal)
             let subset = self.merge.is_some() && self.player(node) != self.viewer;
+            let probe = if node == self.root { std::mem::replace(&mut self.probe_next, NIL) } else { NIL };
             let i = match hook(self, node, g) {
+                // (a probe walk, docs/search.md 3.25: the root option `probe_root` named, counted as forced)
+                _ if probe != NIL => {
+                    self.walk_forced = probe;
+                    probe as usize
+                }
                 Some(i) => i,
                 // (the Gumbel root search, docs/search.md 3.7: sequential halving at the root, PUCT below)
                 None if node == self.root && self.gumbel.is_some() => self.gumbel_select(),
@@ -1630,6 +1663,7 @@ impl<G: SearchGame> Tree<G> {
             forced_win: self.forced_win,
             forced_n: self.forced_n,
             walk_forced: self.walk_forced,
+            probe_next: self.probe_next,
             belief: self.belief.take(),
             belief_mix: self.belief_mix,
             gumbel: self.gumbel.take(),

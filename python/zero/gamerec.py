@@ -105,6 +105,9 @@ def from_row(row, it, src):
         rec['abort_reason'] = row['abort_reason']
     if row.get('branch') is not None:
         rec['branch'] = branch_block(row['branch'], lg.get('branch_from'))
+    if row.get('escalated'):
+        # (the escalation trigger, docs/az.md 92: the game's samples an escalated search recorded, by index)
+        rec['escalated'] = [int(i) for i in row['escalated']]
     return rec, lg['spec']
 
 
@@ -129,6 +132,8 @@ def from_farm(rec, spec, it, src, machine=None):
         out['abort_reason'] = rec['abort_reason']
     if rec.get('branch') is not None:
         out['branch'] = branch_block(rec['branch'], rec['branch'].get('from'))
+    if rec.get('escalated'):
+        out['escalated'] = [int(i) for i in rec['escalated']]
     return out, spec
 
 

@@ -163,6 +163,20 @@ def _budget_of(cfg):
     return fingerprint(cfg)
 
 
+def _full_tags_of(cfg):
+    """A run's full searches at chosen decision classes (`fulltags.fingerprint`, '' when off): what a worker's hello
+    reports and the run checks (docs/az.md 91) - an older checkout would draw those decisions' budgets by the coin."""
+    from .fulltags import fingerprint
+    return fingerprint(cfg)
+
+
+def _escalate_of(cfg):
+    """A run's escalation trigger (`escalate.fingerprint`, '' when off): what a worker's hello reports and the run checks
+    (docs/az.md 92) - an older checkout would keep every fast search in silence."""
+    from .escalate import fingerprint
+    return fingerprint(cfg)
+
+
 def _value_q_of(cfg):
     """A run's outcome-weighted value targets (`valuetags.fingerprint`, '' when off): what a worker's hello reports and
     the run checks (docs/az.md 89) - an older checkout would record those rows with the plain targets in silence."""
@@ -1384,6 +1398,16 @@ class RemotePlay:
                     # a checkout without outcome-weighted value targets would record those rows with the plain
                     # targets in silence: never used (docs/az.md 89)
                     s.no_value_q = ev.get('value_q')
+                want_f = _full_tags_of(self.R.cfg) if self.mode == 'selfplay' else ''
+                if want_f and ev.get('full_tags') != want_f:
+                    # a checkout without full searches at chosen classes would draw those decisions' budgets by the
+                    # coin in silence: never used (docs/az.md 91)
+                    s.no_full_tags = ev.get('full_tags')
+                want_e = _escalate_of(self.R.cfg) if self.mode == 'selfplay' else ''
+                if want_e and ev.get('escalate') != want_e:
+                    # a checkout without the escalation trigger would keep every fast search in silence: never used
+                    # (docs/az.md 92)
+                    s.no_escalate = ev.get('escalate')
                 want_v = _value_choice_of(self.R.cfg) if self.mode == 'selfplay' else ''
                 if want_v and ev.get('value_choice') != want_v:
                     # a checkout without value choices would search them as any decision, recorded, in silence:
@@ -1589,6 +1613,20 @@ class RemotePlay:
             h.fail_log(f'worker {k} REFUSED: its checkout records the value targets of the run\'s value_q_tags as '
                        f'{s.no_value_q!r}, the run as {_value_q_of(self.R.cfg)!r} (an older checkout has none: docs/az.md '
                        f'98); killed, retried in 10 minutes')
+            s.kill()
+            return
+        if hasattr(s, 'no_full_tags'):
+            h.next_try[k] = now + max(self.retry_s, 600.0)
+            h.fail_log(f'worker {k} REFUSED: its checkout plays the full searches of the run\'s selfplay_full_tags as '
+                       f'{s.no_full_tags!r}, the run as {_full_tags_of(self.R.cfg)!r} (an older checkout has none: docs/az.md '
+                       f'91); killed, retried in 10 minutes')
+            s.kill()
+            return
+        if hasattr(s, 'no_escalate'):
+            h.next_try[k] = now + max(self.retry_s, 600.0)
+            h.fail_log(f'worker {k} REFUSED: its checkout plays the run\'s escalation trigger as {s.no_escalate!r}, the '
+                       f'run as {_escalate_of(self.R.cfg)!r} (an older checkout has none: docs/az.md 92); killed, '
+                       f'retried in 10 minutes')
             s.kill()
             return
         if hasattr(s, 'no_value_choice'):
@@ -2724,6 +2762,8 @@ class Worker:
                       **({} if self.test.get('no_value_choice') else {'value_choice': _value_choice_of(self.cfg)}),
                       **({} if self.test.get('no_budget') else {'budget': _budget_of(self.cfg)}),
                       **({} if self.test.get('no_value_q') else {'value_q': _value_q_of(self.cfg)}),
+                      **({} if self.test.get('no_full_tags') else {'full_tags': _full_tags_of(self.cfg)}),
+                      **({} if self.test.get('no_escalate') else {'escalate': _escalate_of(self.cfg)}),
                       # (variable-length rows: this checkout carries tails and overrides end to end, R13)
                       **({} if self.test.get('no_tails') else {'caps': ['tails']}),
                       **({} if self.test.get('no_episodes') else {'episodes': _episodes_of(self.cfg)}),

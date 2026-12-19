@@ -799,6 +799,15 @@ impl PySearchTree {
     fn root_win_pruned(&self) -> Option<Vec<f64>> {
         self.t.root_win_pruned()
     }
+    /// The escalation trigger's probe (docs/search.md 3.25): the next simulation takes root option `i`, a forced walk.
+    fn probe_root(&mut self, i: usize) -> PyResult<()> {
+        self.t.probe_root(i).map_err(verr)
+    }
+    /// Per root option: the chance keys sampled through it (its move met chance).
+    #[getter]
+    fn root_nouts(&self) -> Vec<u32> {
+        self.t.root_nouts()
+    }
     /// The Gumbel root search from now on (docs/search.md 3.7): sequential halving over `min(m,
     /// options)` root options for `budget` root walks, `noise` the Gumbel noise per root option
     /// (None or []: none), sigma's completed-Q transform `c_visit` / `c_scale`. Off: `clear_gumbel`.
@@ -1287,6 +1296,22 @@ impl PySearchDriver {
             d.set_item("cap_f_e6", s.cap_f_e6)?;
             d.set_item("cap_changed", s.cap_changed)?;
             d.set_item("cap_targets", s.cap_targets)?;
+            if s.cap_forced > 0 {
+                // (docs/search.md 3.24: only with full_tags forcing a full search; every other stats dict as before)
+                d.set_item("cap_forced", s.cap_forced)?;
+            }
+            if s.esc_checked > 0 || s.esc_walks > 0 {
+                // the escalation trigger (docs/search.md 3.25: only with it on); esc_tags {tag: [checked, escalated]}
+                d.set_item("esc_checked", s.esc_checked)?;
+                d.set_item("esc_triggered", s.esc_triggered)?;
+                d.set_item("esc_walks", s.esc_walks)?;
+                d.set_item("esc_dropped_sims", s.esc_dropped_sims)?;
+                let t = PyDict::new(py);
+                for &(tag, a, b) in &s.esc_tags {
+                    t.set_item(tag, (a, b))?;
+                }
+                d.set_item("esc_tags", t)?;
+            }
         }
         if self.rows.tails {
             // variable-length rows (docs/search.md 2.15; only a game with tail segments)
@@ -1508,6 +1533,10 @@ fn result_row<'py>(py: Python<'py>, r: &zero_search::driver::GameResult) -> PyRe
     if let Some(k) = r.neartie {
         // near-tie branches (docs/search.md 2.11.1): the game's eligible decisions
         d.set_item("neartie", k)?;
+    }
+    if !r.escalated.is_empty() {
+        // the escalation trigger (docs/search.md 3.25): the game's samples an escalated search recorded (their indices)
+        d.set_item("escalated", r.escalated.clone())?;
     }
     if r.branched {
         // (the game spawned a branch: its row follows, docs/search.md 2.17)

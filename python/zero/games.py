@@ -177,7 +177,7 @@ def nn_seat(key='m', sims=64, c_puct=1.0, selfplay=False, alpha=0.3, eps=0.25, t
             belief_tilts=None, root_search='puct', gumbel_m=16, gumbel_scale=1.0, gumbel_c_visit=None, gumbel_c_scale=None,
             eval_cache=0, resign_t=0.0, resign_k=5, resign_noresign=0.1, cq_prior_w=1.0, infoset_merge=False,
             value_choice_worlds=0, value_choice_temp=0.0, p_full_rule='random', p_full_floor=0.05, p_full_shape='linear',
-            p_full_u_mean=None, value_q_tags=None):
+            p_full_u_mean=None, value_q_tags=None, full_tags=None, escalate=None):
     """A network seat dict. policy_target: training target of its recorded decisions, 'visits'
     (the root visit distribution) | 'cq' (Gumbel AlphaZero's completed-Q target with cq_c_visit,
     cq_c_scale; docs/search.md 3.1). sims_minor: simulations of the game's minor decisions
@@ -221,7 +221,10 @@ def nn_seat(key='m', sims=64, c_puct=1.0, selfplay=False, alpha=0.3, eps=0.25, t
     p_full_floor) g(u) / p_full_u_mean), u = 1 - max of the root's priors, g the p_full_shape 'linear' | 'sqrt' |
     'square'; zero/budget.py). value_q_tags: outcome-weighted value targets (docs/search.md 3.23; zero/valuetags.py):
     [[tag, v], ...] - the records at those decision classes train on (1 - v) z + v q; a self-play seat's (None / []:
-    no key, the seat of before)."""
+    no key, the seat of before). full_tags: full searches at chosen decision classes (docs/search.md 3.24;
+    zero/fulltags.py): [tag, ...] - a playout-cap self-play seat searches those decisions fully (None / []: no key).
+    escalate: the escalation trigger (docs/search.md 3.25; zero/escalate.py): {neglect, share, delta, samples} - a
+    playout-cap self-play seat's (None: no key)."""
     from .mcts import (check_belief, check_belief_tilts, check_cq_prior_w, check_leaf_view, check_merge, check_root_min,
                        check_root_search, check_select, check_select_transform, select_transform)
     check_select(select, select_min_visits)
@@ -296,6 +299,15 @@ def nn_seat(key='m', sims=64, c_puct=1.0, selfplay=False, alpha=0.3, eps=0.25, t
         if not selfplay:
             raise ValueError('value_q_tags: a self-play seat only (evaluations record nothing)')
         d['value_q_tags'] = [[int(t), float(v)] for t, v in sorted(value_q_tags)]
+    if full_tags:
+        if not selfplay or sims_fast is None:
+            raise ValueError('full_tags: a playout-cap self-play seat only (sims_fast)')
+        d['full_tags'] = sorted(int(t) for t in full_tags)
+    if escalate:
+        if not selfplay or sims_fast is None:
+            raise ValueError('escalate: a playout-cap self-play seat only (sims_fast)')
+        d['escalate'] = {'neglect': int(escalate['neglect']), 'share': float(escalate['share']),
+                         'delta': float(escalate['delta']), 'samples': int(escalate['samples'])}
     return d
 
 

@@ -4951,6 +4951,8 @@ mod budget;
 mod neartie;
 // kind branches and outcome-weighted value targets (docs/search.md 2.11.2, 3.23)
 mod kind;
+// full searches at chosen classes and the escalation trigger (docs/search.md 3.24, 3.25)
+mod escalate;
 
 // ---------------------------------------------------------------- reuse by the observation (docs/search.md 3.18)
 

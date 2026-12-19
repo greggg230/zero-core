@@ -167,6 +167,11 @@ pub fn game_json(row: &GameResult, samples: &[Record]) -> Result<Value, String> 
         // (the near-tie rule's eligible decisions of the game, docs/search.md 2.11.1: a tally, not replayed)
         o.insert("neartie".into(), json!(k));
     }
+    if !row.escalated.is_empty() {
+        // (the escalation trigger, docs/search.md 3.25: the indices of the samples escalated searches recorded - the
+        // full searches the trigger chose, not the coin; the key exists only then)
+        o.insert("escalated".into(), json!(row.escalated));
+    }
     if !row.episodes.is_empty() {
         if t.episode_setups.len() != row.episodes.len() {
             return Err(format!("game {}: {} episodes, {} setup records", row.gid, row.episodes.len(), t.episode_setups.len()));

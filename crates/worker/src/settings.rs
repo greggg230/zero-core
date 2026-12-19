@@ -336,7 +336,33 @@ pub fn selfplay_seat(c: &Settings, key: &str) -> Result<Value, String> {
         let list = vq.into_iter().map(|(t, v)| Value::from(vec![Value::from(t as i64), Value::from(v)])).collect::<Vec<_>>();
         seat.as_object_mut().ok_or("internal: a seat that is not a dict")?.insert("value_q_tags".into(), Value::from(list));
     }
+    // fulltags.seat_keys(c): full searches at chosen decision classes (docs/az.md 91), the key only when on
+    let ft = tag_setting(c, "selfplay_full_tags")?;
+    if !ft.is_empty() {
+        let list = ft.into_iter().map(|t| Value::from(t as i64)).collect::<Vec<_>>();
+        seat.as_object_mut().ok_or("internal: a seat that is not a dict")?.insert("full_tags".into(), Value::from(list));
+    }
+    // escalate.seat_keys(c): the escalation trigger (docs/az.md 92), the key only when on
+    if let Some(e) = escalate_keys(c)? {
+        seat.as_object_mut().ok_or("internal: a seat that is not a dict")?.insert("escalate".into(), e);
+    }
     Ok(seat)
+}
+
+/// `escalate.seat_keys(c)` (docs/az.md 92): selfplay_escalate on -> the seat's {neglect, share, delta, samples}
+/// (int(), float(), float(), int() of the run settings, defaults 1, 0.0, 0.0, 4); off -> None.
+pub fn escalate_keys(c: &Settings) -> Result<Option<Value>, String> {
+    let zero = PyJson::Int(0);
+    if !truthy(c.get_or("selfplay_escalate", &zero)) {
+        return Ok(None);
+    }
+    let neglect = py_int("escalate_neglect", c.get_or("escalate_neglect", &PyJson::Int(1)))?;
+    let share = py_float("escalate_neglect_share", c.get_or("escalate_neglect_share", &PyJson::Float(0.0)))?;
+    let delta = py_float("escalate_delta", c.get_or("escalate_delta", &PyJson::Float(0.0)))?;
+    let samples = py_int("escalate_samples", c.get_or("escalate_samples", &PyJson::Int(4)))?;
+    let neglect = u32::try_from(neglect).map_err(|_| format!("escalate_neglect {neglect}: an integer >= 0"))?;
+    let samples = u32::try_from(samples).map_err(|_| format!("escalate_samples {samples}: an integer in 1..64"))?;
+    Ok(Some(serde_json::json!({"neglect": neglect, "share": share, "delta": delta, "samples": samples})))
 }
 
 /// `valuetags.parse(cfg['value_q_tags'])` (docs/az.md 89): 'tag:v,tag:v' -> (tag, v) sorted by tag; '' / missing ->
@@ -994,22 +1020,28 @@ pub fn branch_of(c: &Settings) -> Result<Option<Value>, String> {
 /// `forks.parse_tags(cfg['selfplay_branch_tags'])` (docs/az.md 89): '2' / '2,43' -> sorted distinct tags; '' / missing
 /// -> none; anything else an error (as Python's).
 fn branch_tags(c: &Settings) -> Result<Vec<u16>, String> {
-    let text = match c.get("selfplay_branch_tags") {
+    tag_setting(c, "selfplay_branch_tags")
+}
+
+/// A run setting of decision tags (`forks.parse_tags(cfg[name], name)`: selfplay_branch_tags, selfplay_full_tags):
+/// '2' / '2,43' -> sorted distinct tags; '' / missing -> none; anything else an error (as Python's).
+pub fn tag_setting(c: &Settings, name: &str) -> Result<Vec<u16>, String> {
+    let text = match c.get(name) {
         None | Some(PyJson::Null) => return Ok(Vec::new()),
         Some(PyJson::Str(s)) => s.clone(),
-        Some(v) => return Err(format!("selfplay_branch_tags {}: a string of decision tags ('2', '2,43'; '' = none)", v.dumps())),
+        Some(v) => return Err(format!("{name} {}: a string of decision tags ('2', '2,43'; '' = none)", v.dumps())),
     };
     let mut out: Vec<u16> = Vec::new();
     if text.trim().is_empty() {
         return Ok(out);
     }
     for part in text.trim().split(',') {
-        let t: i64 = part.trim().parse().map_err(|_| format!("selfplay_branch_tags {text:?}: {:?} is not a decision tag (an integer)", part.trim()))?;
+        let t: i64 = part.trim().parse().map_err(|_| format!("{name} {text:?}: {:?} is not a decision tag (an integer)", part.trim()))?;
         if !(0..=0xFFFF).contains(&t) {
-            return Err(format!("selfplay_branch_tags {text:?}: {t} is not in 0..65535"));
+            return Err(format!("{name} {text:?}: {t} is not in 0..65535"));
         }
         if out.contains(&(t as u16)) {
-            return Err(format!("selfplay_branch_tags {text:?}: {t} given twice"));
+            return Err(format!("{name} {text:?}: {t} given twice"));
         }
         out.push(t as u16);
     }
@@ -1223,6 +1255,40 @@ mod tests {
         // an evaluation seat never carries it
         d.set("value_q_tags", PyJson::Str("2:0".into()));
         assert!(!eval_seat(&d, "m", &PyJson::Int(8)).unwrap().as_object().unwrap().contains_key("value_q_tags"));
+    }
+
+    #[test]
+    fn full_tags_and_escalate_are_the_python_drivers() {
+        // fulltags.seat_keys / escalate.seat_keys (docs/az.md 91, 92): the key only when on, the seat of before otherwise
+        let c = base();
+        let s0 = selfplay_seat(&c, "m").unwrap();
+        assert!(!s0.as_object().unwrap().contains_key("full_tags") && !s0.as_object().unwrap().contains_key("escalate"));
+        let mut d = c.clone();
+        d.set("selfplay_full_tags", PyJson::Str("".into()));
+        d.set("selfplay_escalate", PyJson::Int(0));
+        d.set("escalate_delta", PyJson::Float(0.5));
+        assert_eq!(selfplay_seat(&d, "m").unwrap(), s0);
+        d.set("selfplay_full_tags", PyJson::Str("43, 2".into()));
+        d.set("selfplay_escalate", PyJson::Int(1));
+        d.set("escalate_delta", PyJson::Float(0.02));
+        d.set("escalate_samples", PyJson::Int(3));
+        let s = selfplay_seat(&d, "m").unwrap();
+        assert_eq!(s["full_tags"], serde_json::json!([2, 43]));
+        assert_eq!(s["escalate"], serde_json::json!({"neglect": 1, "share": 0.0, "delta": 0.02, "samples": 3}));
+        let cfg = selfplay_driver_cfg(&d, &info(), 0, 0).unwrap();
+        match &cfg.seats[0] {
+            zero_search::driver::SeatCfg::Nn(n) => {
+                assert_eq!(n.full_tags, vec![2, 43]);
+                assert_eq!(n.escalate, Some(zero_search::driver::Escalate { neglect: 1, share: 0.0, delta: 0.02, samples: 3 }));
+            }
+            s => panic!("{s:?}"),
+        }
+        d.set("escalate_samples", PyJson::Int(0));
+        assert!(selfplay_driver_cfg(&d, &info(), 0, 0).unwrap_err().contains("samples"));
+        // an evaluation seat never carries them
+        d.set("escalate_samples", PyJson::Int(4));
+        let e = eval_seat(&d, "m", &PyJson::Int(8)).unwrap();
+        assert!(!e.as_object().unwrap().contains_key("escalate") && !e.as_object().unwrap().contains_key("full_tags"));
     }
 
     #[test]
