@@ -194,6 +194,12 @@ class GamePackage:
                     in `seat`, made of the phase's spec; None: the phase's. So a game can give the learner and its
                     opponent different setups while the seats alternate. Rolling self-play on this machine only. Default
                     none: every game the phase's spec
+    hidden_info     the package's games of hidden information (game names, the resolved ones: list every layout
+                    revision's name; docs/az.md 16.6): a NEW run of one of them - a run without a recorded config - searches
+                    with root-view leaf values and records value-only samples by default (`zero.run.HIDDEN_INFO_DEFAULTS`:
+                    selfplay_ / eval_leaf_value_view 'root', selfplay_view_samples 0.5) unless its preset or its flags set
+                    them; a run's recorded config keeps what it recorded (a key it lacks: 'mover' / 0, the value of before).
+                    Default none: every game a perfect-information game ('mover', the cheaper equivalent there)
     """
 
     def __init__(self, name, title, root, engine=None, run_module=None, game='toy', specs=None,
@@ -203,7 +209,7 @@ class GamePackage:
                  replay_aux=None, readers=None, remote_eval_files=None, settings=None, selfplay_specs=None,
                  remote_eval_inputs=None, evals_every=None, companion=None, on_fork=None, engine_paths=None,
                  setting_classes=None, h2h_backend=None, farm_build=None, game_aliases=None, row_selectors=None,
-                 id_games=None, spec_assets=None, league_specs=None):
+                 id_games=None, spec_assets=None, league_specs=None, hidden_info=None):
         self.name = name
         self.title = title
         self.root = os.path.abspath(root)
@@ -272,6 +278,9 @@ class GamePackage:
         self.row_selectors = dict(row_selectors or {})
         self.id_games = dict(id_games or {})
         self.spec_assets = dict(spec_assets or {})
+        if isinstance(hidden_info, str) or not all(isinstance(g, str) and g for g in (hidden_info or ())):
+            raise ValueError(f'{name}: hidden_info {hidden_info!r} is not a collection of game names')
+        self.hidden_info = frozenset(hidden_info or ())
         for k, c in self.setting_classes.items():
             if k not in self.settings:
                 raise ValueError(f'{name}: setting_classes names {k!r}, which is not one of the package\'s settings')

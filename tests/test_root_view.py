@@ -85,6 +85,66 @@ def test_settings_seats_and_names(tmp_path):
         assert h2h._tag(dict(G.nn_seat('a', 8), **rule)) == tag
 
 
+def test_hidden_information_games_default_to_root_view_for_new_runs_only(monkeypatch):
+    """docs/az.md 16.6: a NEW run of a game its package declares of hidden information gets root-view leaf values and
+    value-only samples 0.5 unless its preset or its flags set them; a recorded run config keeps what it recorded, and
+    a key it lacks (a run of before the setting) stays 'mover' / 0; a perfect-information game keeps DEFAULTS."""
+    from zero import package
+    from zero import run as R
+    from zero.tools import fork_run as FR
+    hid = R.HIDDEN_INFO_DEFAULTS
+    assert hid == {'selfplay_leaf_value_view': 'root', 'eval_leaf_value_view': 'root', 'selfplay_view_samples': 0.5}
+    keys = tuple(hid)
+
+    def view(cfg):
+        return tuple(cfg[k] for k in keys)
+
+    def resolve(argv=(), saved=None):
+        return R.resolve_config(R.parse(['--run', 'x'] + list(argv)), dict(saved or {}))
+
+    MOVER = ('mover', 'mover', 0.0)
+    ROOT = ('root', 'root', 0.5)
+    pkg = package.active()
+    assert pkg.hidden_info == frozenset()                  # the core's toys: perfect information
+    assert view(resolve()) == MOVER
+    with pytest.raises(ValueError):
+        package.GamePackage('x', 'X', '.', hidden_info='toy')   # (a collection of names, not one string)
+    assert package.GamePackage('x', 'X', '.', hidden_info=['toy']).hidden_info == frozenset({'toy'})
+    monkeypatch.setattr(pkg, 'hidden_info', frozenset({'toy'}))
+    # a new run: the hidden-information defaults
+    assert view(resolve()) == ROOT
+    assert view(resolve(saved={'preset': ''})) == ROOT     # (farm_h2h's --preset settings: not a recorded config)
+    # flags given now win, key by key
+    assert view(resolve(['--selfplay-leaf-value-view', 'mover'])) == ('mover', 'root', 0.5)
+    assert view(resolve(['--selfplay-view-samples', '0'])) == ('root', 'root', 0.0)
+    # a preset's values win
+    monkeypatch.setitem(R.PRESETS, 'test-mover', {'eval_leaf_value_view': 'mover', 'selfplay_view_samples': 0.25})
+    assert view(resolve(['--preset', 'test-mover'])) == ('root', 'mover', 0.25)
+    # a recorded run config: what it recorded ...
+    rec = resolve(['--selfplay-leaf-value-view', 'mover', '--eval-leaf-value-view', 'mover',
+                   '--selfplay-view-samples', '0'])
+    assert R.RECORDED_KEY in rec and view(rec) == MOVER
+    assert view(resolve(saved=rec)) == MOVER
+    assert view(resolve(saved=resolve())) == ROOT
+    # ... and a key it lacks (recorded before the setting existed) is the value its run played with
+    old = {k: v for k, v in rec.items() if k not in keys}
+    assert view(resolve(saved=old)) == MOVER
+    # its flags given now still change it (an explicit re-configuration)
+    assert view(resolve(['--selfplay-leaf-value-view', 'root', '--eval-leaf-value-view', 'root'], saved=old)) == (
+        'root', 'root', 0.0)
+    # the start's note
+    assert 'a new run' in R.leaf_view_note(resolve(), {})
+    assert 'as this run recorded' in R.leaf_view_note(resolve(saved=old), old)
+    assert R.leaf_view_note(resolve(saved=resolve()), resolve()) is None
+    monkeypatch.setattr(pkg, 'hidden_info', frozenset())
+    assert R.leaf_view_note(resolve(), {}) is None and view(resolve()) == MOVER
+    # fork_run's continuation keeps its source's view (its config) and says how to adopt root view
+    monkeypatch.setattr(pkg, 'hidden_info', frozenset({'toy'}))
+    assert 'LEAF VALUES: the fork keeps' in FR.leaf_view_note(dict(rec, game='toy'))
+    assert FR.leaf_view_note(dict(resolve(), game='toy')) is None
+    assert FR.leaf_view_note(dict(rec, game='other')) is None
+
+
 def test_view_pick_matches_the_rust_driver():
     E = G.engine()
     rng = random.Random(3)

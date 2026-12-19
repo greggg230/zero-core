@@ -1340,7 +1340,9 @@ cards as known (a guess of the root decider's, not that seat's real hand). MTG Z
 0.51, the keeper's own view at 0.36; roughly every other leaf of a two-player search is another
 seat's.
 
-**The setting** (seat key `leaf_value_view`: `'mover'` default | `'root'`). With `'root'` a leaf whose
+**The setting** (seat key `leaf_value_view`: `'mover'` default | `'root'`; a run's NEW start of a game its package
+declares of hidden information sends `'root'` by default since 2026-12-19, docs/az.md 90 - the seat default stays
+`'mover'`). With `'root'` a leaf whose
 decider is not the tree's viewer is evaluated twice, in the **same batch**: its **priors** from its
 own row `encode(decider)` (they model that seat, which cannot see our hidden cards either) and its
 **value and margin** from a second, value-only row `encode(viewer)` of the same (sampled) state -

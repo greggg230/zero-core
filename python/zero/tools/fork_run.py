@@ -410,7 +410,23 @@ def continuation(source, dest, it=None, overrides=None, copy=False, net=None, al
               f'its Elo results dropped')
     for ln in farm_notes:
         print(ln, flush=True)
+    note = leaf_view_note(cfg)
+    if note:
+        print(note, flush=True)
     print(f'next: python tools/supervise.py {dest}   (resumes after iteration {it})')
+
+
+def leaf_view_note(cfg):
+    """A continuation keeps its source's settings (docs/az.md 16.6): the line saying so when its game is one of the
+    package's hidden-information games and it keeps 'mover' leaf values (how to adopt root view), else None."""
+    from .. import package
+    sp, ev = cfg.get('selfplay_leaf_value_view', 'mover'), cfg.get('eval_leaf_value_view', 'mover')
+    if cfg.get('game') not in package.active().hidden_info or 'mover' not in (sp, ev):
+        return None
+    return (f"LEAF VALUES: the fork keeps the source's self-play {sp} / evaluation {ev} leaf values; a new run of "
+            f"{cfg['game']} (a hidden-information game) searches with root view + value-only samples 0.5: --set "
+            f"selfplay_leaf_value_view=root eval_leaf_value_view=root selfplay_view_samples=0.5 adopts them "
+            f"(docs/az.md 16.6)")
 
 
 def _late(name, it):

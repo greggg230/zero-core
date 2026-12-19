@@ -136,14 +136,14 @@ settings a run has not stored yet; a run directory keeps its settings across cod
 | `eval_select_c_visit`, `eval_select_c_scale` | unset (None) | the evaluation 'cq' rule's own completed-Q transform: unset = `cq_c_visit` / `cq_c_scale`, the training target's (one knob for both, the behaviour before these settings, bit for bit); a number >= 0 = the rule's own, so a training A/B of `cq_c_scale` no longer changes how the evaluations choose their moves. The rule's name and Elo pool carry the effective value (`cq-n4-v50-s0.3`, `cq-n4` at 50 / 1), so a run with the scale pinned keeps its pool when only `cq_c_scale` changes. The rule 'cq' only (an error with 'visits', as the guard); `none` on the command line unsets a saved value. Every evaluation path follows it (`Run.nn_seat`: yardstick, random, Elo, the `eval_remote`, co-training's evaluations, `eval_yard_net`), and `zero.h2h` / `zero.replay` of the run's checkpoints (sections 5.4, 12.5) |
 | `selfplay_select_c_visit`, `selfplay_select_c_scale` | unset (None) | the same for `selfplay_select` 'cq' (self-play's moves after `temp_moves`, remote self-play too: its checkout must have the setting); the recorded targets keep `cq_c_visit` / `cq_c_scale` whatever these are |
 | `selfplay_root_min_visits`, `eval_root_min_visits`, `root_min_visits_max_actions` | 0, 0, 4 | root minimum visits ("forced playouts", docs/search.md 3.5, section 9.2): a full search whose root has 2 .. `root_min_visits_max_actions` options gives each at least k visits when its budget allows (2 x options x k <= its simulations): the self-play seat's recorded searches (never its fast or minor ones) / every evaluation seat. The forced walks come out of the same budget and are left out of the visit counts (the 'visits' target, temperature sampling, the 'visits' rule) and of the root value target; Q, the 'cq' target and the 'cq' rule use them. The evaluation's floor names its Elo pool (`visits-f4`, `cq-n4-v50-s0.3-f4`; `-f4a6` with max_actions 6), self-play's does not. 0 = off: today's searches bit for bit |
-| `selfplay_leaf_value_view`, `eval_leaf_value_view` | mover, mover | whose view a search leaf's value comes from (docs/search.md 3.6, section 16): 'mover' = the network on the leaf's decider's view (today's searches bit for bit); 'root' = a leaf of another seat than the root decider also sends a value-only row of the root decider's view of the same sampled state (same batch, flagged `ROW_VALUE`), whose value and margin it takes (the priors stay the decider's). The self-play seat (remote self-play too: its checkout must have this core) / every evaluation seat; the evaluation's names its Elo pool (`-rv`), self-play's does not |
+| `selfplay_leaf_value_view`, `eval_leaf_value_view` | mover, mover (a new run of a hidden-information game: root, root - section 90) | whose view a search leaf's value comes from (docs/search.md 3.6, section 16): 'mover' = the network on the leaf's decider's view (today's searches bit for bit); 'root' = a leaf of another seat than the root decider also sends a value-only row of the root decider's view of the same sampled state (same batch, flagged `ROW_VALUE`), whose value and margin it takes (the priors stay the decider's). The self-play seat (remote self-play too: its checkout must have this core) / every evaluation seat; the evaluation's names its Elo pool (`-rv`), self-play's does not |
 | `eval_infoset_merge` | 0 | 1 = every evaluation seat's trees merge their nodes by the root decider's observation (single-observer information-set MCTS inside the tree: the other seat's nodes subset-armed over the union of its sampled worlds' options, the root decider's next decision one node whatever the other seat was dealt; docs/search.md 3.16). Needs `eval_leaf_value_view` 'root'; names the Elo pool (`-ism`); h2h `--a-infoset-merge / --b-infoset-merge`. Self-play: `selfplay_infoset_merge`. 0 = off (nothing changes) (30) |
 | `selfplay_infoset_merge` | 0 | 1 = self-play's seat merges its trees' nodes by the root decider's observation, every search of it (full, fast, minor; docs/search.md 3.16). Needs `selfplay_leaf_value_view` 'root'; the records, root values, value-only samples and resignation read the root as before; the leaf's viewer row is taken from the merged tree's encoding; remote self-play refuses a worker whose checkout does not merge; metrics `selfplay.merge`. 0 = off (nothing changes) (30.1) |
 | `selfplay_belief_tilt`, `eval_belief_tilt` | 0.0, 0.0 | the root's belief (docs/search.md 3.8, section 18): a full search of the seat asks the network's auxiliary head once for the root's prediction of the hidden cards (one `ROW_BELIEF` row of the root's features) and deals every simulation's world by it (the game's `determinize_with`, weights clip((belief / uniform)^tilt, 1/belief_clip, belief_clip)). The self-play seat (a league opponent's too; remote self-play: a checkout without it is refused at its hello, 18.5) / every evaluation seat (its Elo pool's name gets `-b<tilt>`). Needs a checkpoint with the auxiliary head: one without is refused (`net.HeadMissing`, exit 78; 18.3). 0 = off |
 | `belief_clip`, `belief_mix`, `belief_fast` | 20.0, 0.0, 0 | the belief's clip R (every weight in [1/R, R]), the share of a belief search's simulations still dealt uniformly ([0, 1)), and whether fast and minor searches take it too (section 18) |
 | `selfplay_belief_tilts`, `eval_belief_tilts` | {}, {} | per-target tilts of the root's belief (docs/search.md 3.8.1, section 38): `{target: alpha}`, an auxiliary target of the game whose deal the game tilts by its own alpha (MTG Zero: `deck`, the opponent's whole unseen deck); a seat with one > 0 takes the belief (one row per full search) even with its `*_belief_tilt` 0, `belief_clip` / `_mix` / `_fast` applying. The evaluation's names its Elo pool (`-t<target><alpha>`); a remote self-play worker without it is refused at its hello. {} = off |
 | `selfplay_value_choice_worlds`, `selfplay_value_choice_temp`, `eval_value_choice_worlds`, `eval_value_choice_temp` | 0, 0.0, 0, 0.0 | value choices (docs/search.md 3.17, section 39): at a decision the game marks (`SearchGame::value_choice`: MTG Zero's sealed deck choice) the seat values each option by a one-ply lookahead over this many worlds (the network's value from its own view of the state one decision on) and takes the best mean, or draws by softmax(mean / temp); never recorded. The evaluation's names its Elo pool (`-vc<worlds>[t<temp>]`); a remote self-play worker without it is refused at its hello. 0 worlds = off |
-| `selfplay_view_samples`, `view_sample_target` | 0.0, next_q | value-only samples (section 16): this share of self-play's recorded decisions also records the real state from each other recording seat's view - its perspective, no options (no policy loss), z its result - with q = that seat's next search's root value ('next_q'; z if none) or z ('z'). 0 = off |
+| `selfplay_view_samples`, `view_sample_target` | 0.0, next_q (a new run of a hidden-information game: 0.5, next_q - section 90) | value-only samples (section 16): this share of self-play's recorded decisions also records the real state from each other recording seat's view - its perspective, no options (no policy loss), z its result - with q = that seat's next search's root value ('next_q'; z if none) or z ('z'). 0 = off |
 | `selfplay_root_search`, `eval_root_search` | puct, puct | the root search (docs/search.md 3.7, section 19): 'puct' = today's searches bit for bit; 'gumbel' = Gumbel AlphaZero's root - Gumbel noise per root option, sequential halving over the `gumbel_m` options of highest noise + log-prior, the completed-Q sigma - whose move replaces root Dirichlet noise, temperature sampling and the move rule (`*_select`; PUCT stays below the root). Every search of the seat is one (full, fast, minor). The self-play seat (remote self-play and the league seat too: their checkouts must have this core) needs `policy_target` 'cq' (an error otherwise: sequential halving's counts are no policy), its sigma the target's (`cq_c_visit`, `cq_c_scale`); every evaluation seat: sigma the evaluation rule's transform (`eval_select_c_*`, else `cq_c_*`), and its root search names its Elo pool (`gumbel-m16`, `gumbel-m16-v50-s0.3`, `-g1` with noise, `-rv`), self-play's does not. Exclusive with the same side's `*_root_min_visits` (an error). `zero.h2h` / `zero.replay` follow the run's |
 | `gumbel_m`, `selfplay_gumbel_scale`, `eval_gumbel_scale` | 16, 1.0, 0.0 | the Gumbel search's considered options (the paper's and mctx's 16: every option of a smaller root) and its noise scale: self-play's first `temp_moves` searched decisions of a game are searched with `selfplay_gumbel_scale` (1 = the move a sample of the improved policy, the paper's), later ones without - the role temperature had; the evaluation's on every decision (0 = deterministic, the paper's evaluation) |
 | `eval_spec` | '' | the spec of every match that records nothing (evaluation, Elo, reference games); '' = the game package's evaluation spec of the self-play spec (`GamePackage.eval_specs`; MTG: the fixed evaluation deck set), else the spec itself |
@@ -3175,6 +3175,9 @@ two-player search is the opponent's.
 All four settings at their defaults (`mover`, `mover`, 0, `next_q`) are the run of before, byte for
 byte: no seat key is added (`games.nn_seat`), the batches carry `extra` all zero, no row is added, no
 sample recorded, the losses are computed as before. config.json gains the four keys.
+
+Since 2026-12-19 these are the defaults of a perfect-information game and of every run that recorded them; a NEW run of
+a game its package declares of hidden information gets root view and value-only samples 0.5 (section 90).
 
 ### 16.4 Costs
 
@@ -11293,5 +11296,59 @@ unchanged (the near-tie binding test's message for an unknown rule now lists 'ki
 
 ### 89.5 Measured
 
-Nothing yet: MTG Zero's A/B (an EoE fork, control vs kind branches at the mulligan with '2:0' value targets) is the
-first use.
+MTG Zero's A/B (EoE forks of one checkpoint, 40 iterations of 2,400 games each, control vs kind branches at the
+mulligan with '2:0' value targets; its ENGINE.md 291): equal strength (treatment 51.05% +- 0.8 over 2,000 paired games),
+mulligans 2.6% -> 2.9% of games - the policy barely moved. The probe that followed found why: the keep's search value
+came from the opponent's view (section 90).
+
+## 90. Root view by default for hidden-information games (`GamePackage.hidden_info`; MTG Zero's EoE mulligans, 2026-12-19)
+
+### 90.1 Why
+
+With 'mover' leaf values (section 16) a search in a hidden-information game values every leaf where another seat
+decides from THAT seat's view, which cannot see the root decider's hidden cards. MTG Zero's EoE line measured what it
+costs (its ENGINE.md 292): after keeping a 0-land seven on the draw, the leaf (the opponent's first decisions) was
+worth 0.46 to the opponent's row - an average hand's guess - while the mulligan child, valued on the keeper's own
+row, was worth an honest 0.40; the keeper's own row after the keep says 0.28. So the search preferred the keep, the
+policy learned it (the line mulliganed that hand 27% of the time, kept 0-landers won 18%), and outcome-weighted value
+targets at the mulligan (section 89) could not fix a search that misreads the keep. Root view (16) values such leaves
+on the root decider's own view; value-only samples (16.2) train the value head on those views. The user decided
+(2026-12-19) that it is THE setting for hidden-information games - not an opt-in a new run can forget.
+
+### 90.2 What it does
+
+* **The declaration**: `GamePackage(..., hidden_info=[game, ...])` names the package's games of hidden information (the
+  resolved names: every layout revision's). Default none: every game counts as perfect information, where 'mover' is the
+  cheaper equivalent (a leaf's decider sees the whole state too) and stays the default.
+* **New runs** (`zero.run.hidden_info_defaults`, inside `resolve_config`): a run without a recorded config.json -
+  a first start, `fork_run`'s new-network form (its config holds only the game), `zero.farm_h2h --preset` - of a
+  declared game gets `HIDDEN_INFO_DEFAULTS`: `selfplay_leaf_value_view` 'root', `eval_leaf_value_view` 'root',
+  `selfplay_view_samples` 0.5 (`view_sample_target` stays 'next_q'): MTG Zero's Delver line's values since 2026-10-29
+  (section 16; its ENGINE.md 67). Flags given now and the run's preset win, key by key; the values are recorded in the
+  run's config.json like every setting.
+* **Recorded runs keep what they recorded.** A config.json written by zero.run holds every setting (`iters` among them,
+  `RECORDED_KEY`): such a run resumes, restarts and re-pins with exactly its recorded leaf values - 'mover' stays
+  'mover' - and a key it lacks (a run made before section 16) stays DEFAULTS' 'mover' / 0, the value it played with.
+  Only flags given at a start change them, as for any setting. So no existing run changes on resume, and the farm's
+  runs, whose play settings follow their trainer's config each gen, do not either; workers keep 'mover' when a seat
+  names no view (`games.nn_seat` adds the keys only when they differ), as before.
+* **Continuations** (`tools/fork_run.py --source`) copy their source's config: a fork keeps its source's leaf values
+  (an arm of an A/B differs from its source only by what `--set` says) and prints a line `LEAF VALUES: the fork keeps
+  ...` with the `--set` that adopts root view. A run's start logs `LEAF VALUES (...)`: a new run of a declared game its
+  values, a recorded one that keeps 'mover' that it does and how to adopt root view.
+* Evaluations with root view rate in their own Elo pool (`-rv`, 16.2): a run that switches starts a new pool. `zero.h2h`
+  and `zero.replay` follow each checkpoint's run (`eval_leaf_value_view`), as before.
+
+### 90.3 Costs
+
+Section 16.4's: an extra value-only row per leaf of another seat (inference), and `selfplay_view_samples` x (players -
+1) more samples per recorded decision (the window, RAM, training steps). The first run measured on it, MTG Zero's EoE
+general line (its ENGINE.md 292), reports its games/h against its 'mover' predecessor there.
+
+### 90.4 Tests and checks
+
+`tests/test_root_view.py::test_hidden_information_games_default_to_root_view_for_new_runs_only`: the core's toys keep
+'mover'; a declared game's new run gets root view (and `{'preset': ...}` settings too); flags and a preset win key by
+key; a recorded config keeps its values, one lacking the keys resolves to 'mover' / 0, flags given at a restart still
+change them; the start's note and fork_run's. The runs' behaviour is section 16's (unchanged code); the gates of MTG
+Zero's ENGINE.md 292 (optin-core, repin, farm release) ran on it.
