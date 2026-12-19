@@ -11499,7 +11499,8 @@ someone migrates it on purpose.
   * the Python driver (`zero.play.Slot`) refuses a 'mover' seat, and `zero.parity.search_py` a 'mover' reference search.
 * **Earlier, clearer refusals** where a setting has a name: a run's start (`zero.run.root_view_refusal`) refuses
   resolved settings with `selfplay_leaf_value_view` / `eval_leaf_value_view` 'mover' - a recorded config's value, a
-  missing key ('mover', the value its run played with), or a flag - with exit status 78 (`EXIT_REFUSED`: the
+  missing key of a recorded config ('mover', the value its run played with - whatever a preset says now, unless a flag given
+  now sets it), or a flag - with exit status 78 (`EXIT_REFUSED`: the
   supervisor does not restart it), before the config is written, state 'refused', the reason in log.txt; the native
   worker refuses a self-play or evaluation job whose settings give 'mover' (`settings::root_view_check`, naming the run
   setting and seat) before it plays; `tools/fork_run.py --source` refuses a fork that would keep 'mover' before

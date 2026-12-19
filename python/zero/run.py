@@ -570,15 +570,23 @@ def hidden_info_defaults(cfg, saved, given, preset):
 ROOT_VIEW_KEYS = ('selfplay_leaf_value_view', 'eval_leaf_value_view')
 
 
-def root_view_refusal(cfg):
+def root_view_refusal(cfg, saved=None, given=None):
     """The refusal (a message) of a run whose game is root-view-only (`SearchGame::ROOT_VIEW_ONLY`, docs/az.md 93) and
-    whose resolved settings search with 'mover' - a recorded config (a missing key is 'mover', the value its run played
-    with) or a flag - else None. Never switched silently: tools/root_view_migrate.py moves a recorded run on purpose."""
+    whose resolved settings `cfg` search with 'mover' - a recorded config's value, a flag's, a preset's - else None. A
+    recorded run config (`saved`, non-empty) that lacks a key played with 'mover' (DEFAULTS' value when it was made):
+    refused too, whatever a preset says now, unless a flag given now (`given`) sets it. Never switched silently:
+    tools/root_view_migrate.py moves a recorded run on purpose."""
     from .mcts import root_view_only
     game = cfg.get('game')
     if not game or not root_view_only(game):
         return None
-    bad = [f'{k} {cfg.get(k, "mover")!r}' for k in ROOT_VIEW_KEYS if cfg.get(k, 'mover') != 'root']
+    saved, given = saved or {}, given or {}
+
+    def view(k):
+        if saved and k not in saved and k not in given:
+            return 'mover'                          # (the value the recorded run played with)
+        return cfg.get(k, 'mover')
+    bad = [f'{k} {view(k)!r}' for k in ROOT_VIEW_KEYS if view(k) != 'root']
     if not bad:
         return None
     return (f"leaf_value_view 'mover' refused: {game} searches only with root-view leaf values (SearchGame::"
@@ -3376,7 +3384,8 @@ def main(argv=None):
         with open(cfg_path) as f:
             saved = json.load(f)
     cfg = resolve_config(args, saved)
-    refusal = root_view_refusal(cfg)
+    given = {k: getattr(args, k) for k in DEFAULTS if getattr(args, k) is not None}
+    refusal = root_view_refusal(cfg, saved, given)
     if refusal:
         # (docs/az.md 93: before the config is written - a refused start leaves the run as it was)
         log(run, f'run REFUSED (exit status {EXIT_REFUSED}: the supervisor does not restart it): {refusal}')

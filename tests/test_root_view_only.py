@@ -32,6 +32,9 @@ def test_a_runs_start_refuses_mover_and_leaves_its_config(tmp_path, toy_root_onl
     def resolve(argv=(), saved=None):
         return R.resolve_config(R.parse(['--run', 'x'] + list(argv)), dict(saved or {}))
 
+    def view_of(cfg):
+        return cfg['selfplay_leaf_value_view'], cfg['eval_leaf_value_view']
+
     root = ['--selfplay-leaf-value-view', 'root', '--eval-leaf-value-view', 'root']
     e = R.root_view_refusal(resolve())
     assert REFUSED in e and "selfplay_leaf_value_view 'mover'" in e and 'root_view_migrate.py' in e
@@ -40,6 +43,16 @@ def test_a_runs_start_refuses_mover_and_leaves_its_config(tmp_path, toy_root_onl
     # a recorded config that lacks the keys (a run of before the setting): 'mover', refused
     old = {k: v for k, v in resolve(root).items() if k not in R.ROOT_VIEW_KEYS}
     assert REFUSED in R.root_view_refusal(resolve(saved=old))
+    # ... whatever a preset says now (the key is missing from the RECORD), unless a flag given now sets it
+    R.PRESETS['test-root-view'] = {'selfplay_leaf_value_view': 'root', 'eval_leaf_value_view': 'root'}
+    try:
+        old_p = dict(old, preset='test-root-view')
+        assert view_of(resolve(saved=old_p)) == ('root', 'root')
+        assert REFUSED in R.root_view_refusal(resolve(saved=old_p), old_p, {})
+        assert R.root_view_refusal(resolve(root, saved=old_p), old_p, dict(selfplay_leaf_value_view='root',
+                                                                            eval_leaf_value_view='root')) is None
+    finally:
+        del R.PRESETS['test-root-view']
     # the start itself: exit status 78 before anything is written, the state 'refused', the reason in log.txt
     run = tmp_path / 'r'
     run.mkdir()
